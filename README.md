@@ -4,6 +4,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Standalone)-2EA44F)
 ![Architecture](https://img.shields.io/badge/Core-C%23%20via%20Add--Type-68217A)
+![Codi per Gemini](https://img.shields.io/badge/Codi%20creat%20per-Gemini-8E75B2?logo=googlegemini&logoColor=white)
 
 Emulador complet de **Nintendo Game Boy (DMG-01)** contingut en **un únic script autònom de PowerShell (`GameBoyDMG.ps1`)**, sense dependències externes, sense DLL de tercers i compatible tant amb **Windows PowerShell 5.1** com amb **PowerShell 7+**.
 
