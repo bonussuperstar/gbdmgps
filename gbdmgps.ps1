@@ -1,3 +1,9 @@
+# ==============================================================================
+# GameBoyDMG.ps1 (v5 - GbDmgV5)
+# Emulador autonom de Nintendo Game Boy (DMG-01) en PowerShell + C# (Add-Type)
+# Codi creat per Gemini
+# ==============================================================================
+
 param(
     [string]$RomPath = ""
 )
@@ -5,7 +11,7 @@ param(
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-if (-not ([System.Management.Automation.PSTypeName]'GbDmgV4.Emulator').Type) {
+if (-not ([System.Management.Automation.PSTypeName]'GbDmgV5.Emulator').Type) {
     $refAssemblies = @(
         [System.Windows.Forms.Panel].Assembly.Location
         [System.Windows.Forms.IWin32Window].Assembly.Location
@@ -16,17 +22,19 @@ if (-not ([System.Management.Automation.PSTypeName]'GbDmgV4.Emulator').Type) {
     ) | Where-Object { $_ } | Select-Object -Unique
 
     $csharpCode = @'
+// Nucli Game Boy DMG (GbDmgV5) - Codi creat per Gemini
 using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
-namespace GbDmgV4
+namespace GbDmgV5
 {
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     public struct WAVEFORMATEX
@@ -51,6 +59,25 @@ namespace GbDmgV4
         public uint dwLoops;
         public IntPtr lpNext;
         public IntPtr reserved;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct XINPUT_GAMEPAD
+    {
+        public ushort wButtons;
+        public byte bLeftTrigger;
+        public byte bRightTrigger;
+        public short sThumbLX;
+        public short sThumbLY;
+        public short sThumbRX;
+        public short sThumbRY;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct XINPUT_STATE
+    {
+        public uint dwPacketNumber;
+        public XINPUT_GAMEPAD Gamepad;
     }
 
     public static class NativeMethods
@@ -87,9 +114,154 @@ namespace GbDmgV4
 
         [DllImport("winmm.dll")]
         public static extern int waveOutClose(IntPtr hwo);
+
+        [DllImport("xinput1_4.dll", EntryPoint = "XInputGetState")]
+        public static extern uint XInputGetState14(uint dwUserIndex, out XINPUT_STATE pState);
+
+        [DllImport("xinput1_3.dll", EntryPoint = "XInputGetState")]
+        public static extern uint XInputGetState13(uint dwUserIndex, out XINPUT_STATE pState);
+
+        [DllImport("xinput9_1_0.dll", EntryPoint = "XInputGetState")]
+        public static extern uint XInputGetState910(uint dwUserIndex, out XINPUT_STATE pState);
     }
 
-    // Reproductor PCM en temps real via winmm.dll (CALLBACK_NULL, sense handles externs)
+    // Lector XInput natiu amb fallback automatic (1.4 -> 1.3 -> 9.1.0)
+    public class XInputReader
+    {
+        private const ushort BTN_DPAD_UP    = 0x0001;
+        private const ushort BTN_DPAD_DOWN  = 0x0002;
+        private const ushort BTN_DPAD_LEFT  = 0x0004;
+        private const ushort BTN_DPAD_RIGHT = 0x0008;
+        private const ushort BTN_START      = 0x0010;
+        private const ushort BTN_BACK       = 0x0020;
+        private const ushort BTN_RB         = 0x0200;
+        private const ushort BTN_A          = 0x1000;
+        private const ushort BTN_B          = 0x2000;
+        private const ushort BTN_X          = 0x4000;
+        private const ushort BTN_Y          = 0x8000;
+        private const int STICK_DEADZONE    = 8500;
+
+        private int apiVersion = 0; // 14, 13, 910, 0=none
+        private int activeSlot = -1;
+        private int rescanCountdown = 0;
+
+        public volatile bool SwapAB = false; // false = A/Y->A, B/X->B | true = B/Y->A, A/X->B (estil Nintendo)
+        public volatile bool Connected = false;
+        public volatile int ConnectedIndex = -1;
+
+        public XInputReader()
+        {
+            XINPUT_STATE dummy;
+            try { NativeMethods.XInputGetState14(0, out dummy); apiVersion = 14; return; } catch { }
+            try { NativeMethods.XInputGetState13(0, out dummy); apiVersion = 13; return; } catch { }
+            try { NativeMethods.XInputGetState910(0, out dummy); apiVersion = 910; return; } catch { }
+            apiVersion = 0;
+        }
+
+        private uint GetState(uint index, out XINPUT_STATE state)
+        {
+            state = new XINPUT_STATE();
+            if (apiVersion == 14) return NativeMethods.XInputGetState14(index, out state);
+            if (apiVersion == 13) return NativeMethods.XInputGetState13(index, out state);
+            if (apiVersion == 910) return NativeMethods.XInputGetState910(index, out state);
+            return 1167u; // ERROR_DEVICE_NOT_CONNECTED
+        }
+
+        // Retorna mascares actives a nivell baix (1 = lliure, 0 = premut)
+        public void Poll(out byte dirMask, out byte btnMask, out bool turbo)
+        {
+            dirMask = 0x0F;
+            btnMask = 0x0F;
+            turbo = false;
+
+            if (apiVersion == 0)
+            {
+                Connected = false;
+                ConnectedIndex = -1;
+                return;
+            }
+
+            XINPUT_STATE st = new XINPUT_STATE();
+            bool ok = false;
+
+            if (activeSlot >= 0)
+            {
+                if (GetState((uint)activeSlot, out st) == 0u)
+                {
+                    ok = true;
+                }
+                else
+                {
+                    activeSlot = -1;
+                    rescanCountdown = 0;
+                }
+            }
+
+            if (!ok)
+            {
+                if (rescanCountdown > 0)
+                {
+                    rescanCountdown--;
+                    Connected = false;
+                    ConnectedIndex = -1;
+                    return;
+                }
+
+                for (uint i = 0; i < 4; i++)
+                {
+                    if (GetState(i, out st) == 0u)
+                    {
+                        activeSlot = (int)i;
+                        ok = true;
+                        break;
+                    }
+                }
+
+                if (!ok)
+                {
+                    rescanCountdown = 60; // Re-escaneja cada ~1 segon si no hi ha comandament
+                    Connected = false;
+                    ConnectedIndex = -1;
+                    return;
+                }
+            }
+
+            Connected = true;
+            ConnectedIndex = activeSlot;
+
+            ushort b = st.Gamepad.wButtons;
+            short lx = st.Gamepad.sThumbLX;
+            short ly = st.Gamepad.sThumbLY;
+
+            // Direccions (0:Right, 1:Left, 2:Up, 3:Down)
+            if ((b & BTN_DPAD_RIGHT) != 0 || lx > STICK_DEADZONE)  dirMask &= unchecked((byte)~0x01);
+            if ((b & BTN_DPAD_LEFT) != 0  || lx < -STICK_DEADZONE) dirMask &= unchecked((byte)~0x02);
+            if ((b & BTN_DPAD_UP) != 0    || ly > STICK_DEADZONE)  dirMask &= unchecked((byte)~0x04);
+            if ((b & BTN_DPAD_DOWN) != 0  || ly < -STICK_DEADZONE) dirMask &= unchecked((byte)~0x08);
+
+            // Botons (0:A, 1:B, 2:Select, 3:Start)
+            bool pressA, pressB;
+            if (!SwapAB)
+            {
+                pressA = (b & (BTN_A | BTN_Y)) != 0;
+                pressB = (b & (BTN_B | BTN_X)) != 0;
+            }
+            else
+            {
+                pressA = (b & (BTN_B | BTN_Y)) != 0;
+                pressB = (b & (BTN_A | BTN_X)) != 0;
+            }
+
+            if (pressA)               btnMask &= unchecked((byte)~0x01);
+            if (pressB)               btnMask &= unchecked((byte)~0x02);
+            if ((b & BTN_BACK) != 0)  btnMask &= unchecked((byte)~0x04);
+            if ((b & BTN_START) != 0) btnMask &= unchecked((byte)~0x08);
+
+            turbo = (st.Gamepad.bRightTrigger > 80) || ((b & BTN_RB) != 0);
+        }
+    }
+
+    // Reproductor PCM en temps real via winmm.dll (CALLBACK_NULL)
     public class WaveOutPlayer : IDisposable
     {
         private const uint WAVE_MAPPER = 0xFFFFFFFFu;
@@ -98,7 +270,7 @@ namespace GbDmgV4
         private const int WHDR_DONE = 0x00000001;
 
         public const int SampleRate = 44100;
-        public const int BufferFrames = 512; // ~11.6 ms per buffer
+        public const int BufferFrames = 512;
         public const int BufferCount = 6;
 
         private class BufferSlot
@@ -120,7 +292,6 @@ namespace GbDmgV4
         private int flagsOffset;
         private bool disposed = false;
 
-        // Diagnostics
         public uint DeviceCount { get; private set; }
         public int OpenError { get; private set; }
         public int PrepareError { get; private set; }
@@ -150,11 +321,7 @@ namespace GbDmgV4
             {
                 OpenError = NativeMethods.waveOutOpen(out hWaveOut, 0u, ref fmt, IntPtr.Zero, IntPtr.Zero, CALLBACK_NULL);
             }
-            if (OpenError != 0)
-            {
-                hWaveOut = IntPtr.Zero;
-                return;
-            }
+            if (OpenError != 0) { hWaveOut = IntPtr.Zero; return; }
 
             slots = new BufferSlot[BufferCount];
             for (int i = 0; i < BufferCount; i++)
@@ -176,14 +343,8 @@ namespace GbDmgV4
                 Marshal.StructureToPtr(hdr, s.HeaderPtr, false);
 
                 int prep = NativeMethods.waveOutPrepareHeader(hWaveOut, s.HeaderPtr, hdrSize);
-                if (prep == 0)
-                {
-                    s.Prepared = true;
-                }
-                else
-                {
-                    PrepareError = prep;
-                }
+                if (prep == 0) s.Prepared = true;
+                else PrepareError = prep;
                 slots[i] = s;
             }
         }
@@ -197,10 +358,7 @@ namespace GbDmgV4
                 if (s.Submitted)
                 {
                     int flags = Marshal.ReadInt32(s.HeaderPtr, flagsOffset);
-                    if ((flags & WHDR_DONE) != 0)
-                    {
-                        s.Submitted = false;
-                    }
+                    if ((flags & WHDR_DONE) != 0) s.Submitted = false;
                 }
             }
         }
@@ -212,10 +370,7 @@ namespace GbDmgV4
                 if (hWaveOut == IntPtr.Zero || slots == null) return 0;
                 ReclaimFinished();
                 int q = 0;
-                for (int i = 0; i < BufferCount; i++)
-                {
-                    if (slots[i].Submitted) q++;
-                }
+                for (int i = 0; i < BufferCount; i++) if (slots[i].Submitted) q++;
                 return q;
             }
         }
@@ -233,7 +388,6 @@ namespace GbDmgV4
             {
                 staging[stagingPos++] = left;
                 staging[stagingPos++] = right;
-
                 if (stagingPos >= staging.Length)
                 {
                     stagingPos = 0;
@@ -245,7 +399,6 @@ namespace GbDmgV4
         private void SubmitStagingLocked(bool dropIfFull)
         {
             ReclaimFinished();
-
             BufferSlot target = FindFreeSlot();
             if (target == null)
             {
@@ -263,17 +416,9 @@ namespace GbDmgV4
             }
 
             Buffer.BlockCopy(staging, 0, target.Data, 0, staging.Length * 2);
-
             int wr = NativeMethods.waveOutWrite(hWaveOut, target.HeaderPtr, hdrSize);
-            if (wr == 0)
-            {
-                target.Submitted = true;
-                BuffersSent++;
-            }
-            else
-            {
-                WriteError = wr;
-            }
+            if (wr == 0) { target.Submitted = true; BuffersSent++; }
+            else WriteError = wr;
         }
 
         private BufferSlot FindFreeSlot()
@@ -320,7 +465,6 @@ namespace GbDmgV4
             {
                 if (disposed) return;
                 disposed = true;
-
                 if (hWaveOut != IntPtr.Zero)
                 {
                     NativeMethods.waveOutReset(hWaveOut);
@@ -331,20 +475,9 @@ namespace GbDmgV4
                             BufferSlot s = slots[i];
                             if (s != null)
                             {
-                                if (s.Prepared)
-                                {
-                                    NativeMethods.waveOutUnprepareHeader(hWaveOut, s.HeaderPtr, hdrSize);
-                                    s.Prepared = false;
-                                }
-                                if (s.HeaderPtr != IntPtr.Zero)
-                                {
-                                    Marshal.FreeHGlobal(s.HeaderPtr);
-                                    s.HeaderPtr = IntPtr.Zero;
-                                }
-                                if (s.DataHandle.IsAllocated)
-                                {
-                                    s.DataHandle.Free();
-                                }
+                                if (s.Prepared) { NativeMethods.waveOutUnprepareHeader(hWaveOut, s.HeaderPtr, hdrSize); s.Prepared = false; }
+                                if (s.HeaderPtr != IntPtr.Zero) { Marshal.FreeHGlobal(s.HeaderPtr); s.HeaderPtr = IntPtr.Zero; }
+                                if (s.DataHandle.IsAllocated) s.DataHandle.Free();
                             }
                         }
                     }
@@ -355,7 +488,7 @@ namespace GbDmgV4
         }
     }
 
-    // APU completa de Game Boy DMG (CH1 Pulse+Sweep, CH2 Pulse, CH3 Wave, CH4 Noise)
+    // APU completa de Game Boy DMG
     public class Apu
     {
         public const double BaseCyclesPerSample = 4194304.0 / WaveOutPlayer.SampleRate;
@@ -386,7 +519,6 @@ namespace GbDmgV4
         private int fsCounter;
         private int fsStep;
 
-        // CH1
         private bool ch1Enabled, ch1Dac, ch1LenEn;
         private int ch1Duty, ch1DutyPos, ch1Freq, ch1Timer, ch1Len;
         private int ch1Vol, ch1EnvInit, ch1EnvPeriod, ch1EnvTimer;
@@ -394,18 +526,15 @@ namespace GbDmgV4
         private int ch1SweepPeriod, ch1SweepShift, ch1SweepTimer, ch1SweepShadow;
         private bool ch1SweepNeg, ch1SweepEnabled, ch1SweepNegUsed;
 
-        // CH2
         private bool ch2Enabled, ch2Dac, ch2LenEn;
         private int ch2Duty, ch2DutyPos, ch2Freq, ch2Timer, ch2Len;
         private int ch2Vol, ch2EnvInit, ch2EnvPeriod, ch2EnvTimer;
         private bool ch2EnvUp, ch2EnvRunning;
 
-        // CH3
         private bool ch3Enabled, ch3Dac, ch3LenEn;
         private int ch3Freq, ch3Timer, ch3Len, ch3VolCode, ch3WavePos;
         private byte ch3SampleByte;
 
-        // CH4
         private bool ch4Enabled, ch4Dac, ch4LenEn;
         private int ch4Timer, ch4Len, ch4Shift, ch4DivCode;
         private bool ch4Width7;
@@ -413,18 +542,15 @@ namespace GbDmgV4
         private int ch4Vol, ch4EnvInit, ch4EnvPeriod, ch4EnvTimer;
         private bool ch4EnvUp, ch4EnvRunning;
 
-        // Mixer / Master
         private int masterVolL, masterVolR;
         private byte panning;
 
-        // Downsampling & High-Pass Filter
         private double cyclesPerSample = BaseCyclesPerSample;
         private double sampleAccum;
         private float mixSumL, mixSumR;
         private int mixCount;
         private float hpfCapL, hpfCapR;
 
-        // User controls
         public volatile bool Muted = false;
         public volatile float UserVolume = 0.75f;
         public volatile bool EnableCh1 = true;
@@ -440,9 +566,72 @@ namespace GbDmgV4
             Reset();
         }
 
-        public void SetRateSkew(double skew)
+        public void SetRateSkew(double skew) { cyclesPerSample = BaseCyclesPerSample * skew; }
+
+        public void SaveState(BinaryWriter w)
         {
-            cyclesPerSample = BaseCyclesPerSample * skew;
+            w.Write(regs);
+            w.Write(waveRam);
+            w.Write(power); w.Write(fsCounter); w.Write(fsStep);
+
+            w.Write(ch1Enabled); w.Write(ch1Dac); w.Write(ch1LenEn);
+            w.Write(ch1Duty); w.Write(ch1DutyPos); w.Write(ch1Freq); w.Write(ch1Timer); w.Write(ch1Len);
+            w.Write(ch1Vol); w.Write(ch1EnvInit); w.Write(ch1EnvPeriod); w.Write(ch1EnvTimer);
+            w.Write(ch1EnvUp); w.Write(ch1EnvRunning);
+            w.Write(ch1SweepPeriod); w.Write(ch1SweepShift); w.Write(ch1SweepTimer); w.Write(ch1SweepShadow);
+            w.Write(ch1SweepNeg); w.Write(ch1SweepEnabled); w.Write(ch1SweepNegUsed);
+
+            w.Write(ch2Enabled); w.Write(ch2Dac); w.Write(ch2LenEn);
+            w.Write(ch2Duty); w.Write(ch2DutyPos); w.Write(ch2Freq); w.Write(ch2Timer); w.Write(ch2Len);
+            w.Write(ch2Vol); w.Write(ch2EnvInit); w.Write(ch2EnvPeriod); w.Write(ch2EnvTimer);
+            w.Write(ch2EnvUp); w.Write(ch2EnvRunning);
+
+            w.Write(ch3Enabled); w.Write(ch3Dac); w.Write(ch3LenEn);
+            w.Write(ch3Freq); w.Write(ch3Timer); w.Write(ch3Len); w.Write(ch3VolCode); w.Write(ch3WavePos);
+            w.Write(ch3SampleByte);
+
+            w.Write(ch4Enabled); w.Write(ch4Dac); w.Write(ch4LenEn);
+            w.Write(ch4Timer); w.Write(ch4Len); w.Write(ch4Shift); w.Write(ch4DivCode);
+            w.Write(ch4Width7); w.Write(ch4Lfsr);
+            w.Write(ch4Vol); w.Write(ch4EnvInit); w.Write(ch4EnvPeriod); w.Write(ch4EnvTimer);
+            w.Write(ch4EnvUp); w.Write(ch4EnvRunning);
+
+            w.Write(masterVolL); w.Write(masterVolR); w.Write(panning);
+        }
+
+        public void LoadState(BinaryReader r)
+        {
+            byte[] rRegs = r.ReadBytes(regs.Length); Buffer.BlockCopy(rRegs, 0, regs, 0, regs.Length);
+            byte[] rWave = r.ReadBytes(waveRam.Length); Buffer.BlockCopy(rWave, 0, waveRam, 0, waveRam.Length);
+            power = r.ReadBoolean(); fsCounter = r.ReadInt32(); fsStep = r.ReadInt32();
+
+            ch1Enabled = r.ReadBoolean(); ch1Dac = r.ReadBoolean(); ch1LenEn = r.ReadBoolean();
+            ch1Duty = r.ReadInt32(); ch1DutyPos = r.ReadInt32(); ch1Freq = r.ReadInt32(); ch1Timer = r.ReadInt32(); ch1Len = r.ReadInt32();
+            ch1Vol = r.ReadInt32(); ch1EnvInit = r.ReadInt32(); ch1EnvPeriod = r.ReadInt32(); ch1EnvTimer = r.ReadInt32();
+            ch1EnvUp = r.ReadBoolean(); ch1EnvRunning = r.ReadBoolean();
+            ch1SweepPeriod = r.ReadInt32(); ch1SweepShift = r.ReadInt32(); ch1SweepTimer = r.ReadInt32(); ch1SweepShadow = r.ReadInt32();
+            ch1SweepNeg = r.ReadBoolean(); ch1SweepEnabled = r.ReadBoolean(); ch1SweepNegUsed = r.ReadBoolean();
+
+            ch2Enabled = r.ReadBoolean(); ch2Dac = r.ReadBoolean(); ch2LenEn = r.ReadBoolean();
+            ch2Duty = r.ReadInt32(); ch2DutyPos = r.ReadInt32(); ch2Freq = r.ReadInt32(); ch2Timer = r.ReadInt32(); ch2Len = r.ReadInt32();
+            ch2Vol = r.ReadInt32(); ch2EnvInit = r.ReadInt32(); ch2EnvPeriod = r.ReadInt32(); ch2EnvTimer = r.ReadInt32();
+            ch2EnvUp = r.ReadBoolean(); ch2EnvRunning = r.ReadBoolean();
+
+            ch3Enabled = r.ReadBoolean(); ch3Dac = r.ReadBoolean(); ch3LenEn = r.ReadBoolean();
+            ch3Freq = r.ReadInt32(); ch3Timer = r.ReadInt32(); ch3Len = r.ReadInt32(); ch3VolCode = r.ReadInt32(); ch3WavePos = r.ReadInt32();
+            ch3SampleByte = r.ReadByte();
+
+            ch4Enabled = r.ReadBoolean(); ch4Dac = r.ReadBoolean(); ch4LenEn = r.ReadBoolean();
+            ch4Timer = r.ReadInt32(); ch4Len = r.ReadInt32(); ch4Shift = r.ReadInt32(); ch4DivCode = r.ReadInt32();
+            ch4Width7 = r.ReadBoolean(); ch4Lfsr = r.ReadUInt16();
+            ch4Vol = r.ReadInt32(); ch4EnvInit = r.ReadInt32(); ch4EnvPeriod = r.ReadInt32(); ch4EnvTimer = r.ReadInt32();
+            ch4EnvUp = r.ReadBoolean(); ch4EnvRunning = r.ReadBoolean();
+
+            masterVolL = r.ReadInt32(); masterVolR = r.ReadInt32(); panning = r.ReadByte();
+
+            sampleAccum = 0.0; mixSumL = 0f; mixSumR = 0f; mixCount = 0;
+            hpfCapL = 0f; hpfCapR = 0f;
+            if (player != null) player.FlushSilence();
         }
 
         public string GetDiagnosticText()
@@ -480,10 +669,7 @@ namespace GbDmgV4
         public void Reset()
         {
             Array.Clear(regs, 0, regs.Length);
-            for (int i = 0; i < 16; i++)
-            {
-                waveRam[i] = (byte)((i & 1) == 0 ? 0x00 : 0xFF);
-            }
+            for (int i = 0; i < 16; i++) waveRam[i] = (byte)((i & 1) == 0 ? 0x00 : 0xFF);
 
             DisableAllChannels();
             power = true;
@@ -491,35 +677,14 @@ namespace GbDmgV4
             fsStep = 0;
 
             WriteReg(0xFF26, 0x80);
-            WriteReg(0xFF10, 0x80);
-            WriteReg(0xFF11, 0xBF);
-            WriteReg(0xFF12, 0xF3);
-            WriteReg(0xFF14, 0xBF);
-            WriteReg(0xFF16, 0x3F);
-            WriteReg(0xFF17, 0x00);
-            WriteReg(0xFF19, 0xBF);
-            WriteReg(0xFF1A, 0x7F);
-            WriteReg(0xFF1B, 0xFF);
-            WriteReg(0xFF1C, 0x9F);
-            WriteReg(0xFF1E, 0xBF);
-            WriteReg(0xFF20, 0xFF);
-            WriteReg(0xFF21, 0x00);
-            WriteReg(0xFF22, 0x00);
-            WriteReg(0xFF23, 0xBF);
-            WriteReg(0xFF24, 0x77);
-            WriteReg(0xFF25, 0xF3);
+            WriteReg(0xFF10, 0x80); WriteReg(0xFF11, 0xBF); WriteReg(0xFF12, 0xF3); WriteReg(0xFF14, 0xBF);
+            WriteReg(0xFF16, 0x3F); WriteReg(0xFF17, 0x00); WriteReg(0xFF19, 0xBF);
+            WriteReg(0xFF1A, 0x7F); WriteReg(0xFF1B, 0xFF); WriteReg(0xFF1C, 0x9F); WriteReg(0xFF1E, 0xBF);
+            WriteReg(0xFF20, 0xFF); WriteReg(0xFF21, 0x00); WriteReg(0xFF22, 0x00); WriteReg(0xFF23, 0xBF);
+            WriteReg(0xFF24, 0x77); WriteReg(0xFF25, 0xF3);
 
-            ch1Enabled = false;
-            ch2Enabled = false;
-            ch3Enabled = false;
-            ch4Enabled = false;
-
-            sampleAccum = 0.0;
-            mixSumL = 0f;
-            mixSumR = 0f;
-            mixCount = 0;
-            hpfCapL = 0f;
-            hpfCapR = 0f;
+            ch1Enabled = ch2Enabled = ch3Enabled = ch4Enabled = false;
+            sampleAccum = 0.0; mixSumL = 0f; mixSumR = 0f; mixCount = 0; hpfCapL = 0f; hpfCapR = 0f;
         }
 
         private void DisableAllChannels()
@@ -542,14 +707,11 @@ namespace GbDmgV4
 
             ch4Enabled = ch4Dac = ch4LenEn = false;
             ch4Timer = ch4Len = ch4Shift = ch4DivCode = 0;
-            ch4Width7 = false;
-            ch4Lfsr = 0x7FFF;
+            ch4Width7 = false; ch4Lfsr = 0x7FFF;
             ch4Vol = ch4EnvInit = ch4EnvPeriod = ch4EnvTimer = 0;
             ch4EnvUp = ch4EnvRunning = false;
 
-            masterVolL = 0;
-            masterVolR = 0;
-            panning = 0;
+            masterVolL = 0; masterVolR = 0; panning = 0;
         }
 
         public byte ReadReg(ushort addr)
@@ -572,24 +734,13 @@ namespace GbDmgV4
 
         public void WriteReg(ushort addr, byte val)
         {
-            if (addr >= 0xFF30 && addr <= 0xFF3F)
-            {
-                waveRam[addr - 0xFF30] = val;
-                return;
-            }
+            if (addr >= 0xFF30 && addr <= 0xFF3F) { waveRam[addr - 0xFF30] = val; return; }
 
             if (addr == 0xFF26)
             {
                 bool nextPower = (val & 0x80) != 0;
-                if (power && !nextPower)
-                {
-                    Array.Clear(regs, 0, regs.Length);
-                    DisableAllChannels();
-                }
-                else if (!power && nextPower)
-                {
-                    fsStep = 0;
-                }
+                if (power && !nextPower) { Array.Clear(regs, 0, regs.Length); DisableAllChannels(); }
+                else if (!power && nextPower) fsStep = 0;
                 power = nextPower;
                 return;
             }
@@ -616,92 +767,29 @@ namespace GbDmgV4
                     ch1SweepNeg = newNeg;
                     ch1SweepShift = val & 7;
                     break;
-                case 0xFF11:
-                    ch1Duty = (val >> 6) & 3;
-                    ch1Len = 64 - (val & 0x3F);
-                    break;
-                case 0xFF12:
-                    ch1EnvInit = (val >> 4) & 0x0F;
-                    ch1EnvUp = (val & 0x08) != 0;
-                    ch1EnvPeriod = val & 7;
-                    ch1Dac = (val & 0xF8) != 0;
-                    if (!ch1Dac) ch1Enabled = false;
-                    break;
-                case 0xFF13:
-                    ch1Freq = (ch1Freq & 0x700) | val;
-                    break;
-                case 0xFF14:
-                    ch1Freq = (ch1Freq & 0xFF) | ((val & 7) << 8);
-                    ch1LenEn = (val & 0x40) != 0;
-                    if ((val & 0x80) != 0) TriggerCh1();
-                    break;
+                case 0xFF11: ch1Duty = (val >> 6) & 3; ch1Len = 64 - (val & 0x3F); break;
+                case 0xFF12: ch1EnvInit = (val >> 4) & 0x0F; ch1EnvUp = (val & 0x08) != 0; ch1EnvPeriod = val & 7; ch1Dac = (val & 0xF8) != 0; if (!ch1Dac) ch1Enabled = false; break;
+                case 0xFF13: ch1Freq = (ch1Freq & 0x700) | val; break;
+                case 0xFF14: ch1Freq = (ch1Freq & 0xFF) | ((val & 7) << 8); ch1LenEn = (val & 0x40) != 0; if ((val & 0x80) != 0) TriggerCh1(); break;
 
-                case 0xFF16:
-                    ch2Duty = (val >> 6) & 3;
-                    ch2Len = 64 - (val & 0x3F);
-                    break;
-                case 0xFF17:
-                    ch2EnvInit = (val >> 4) & 0x0F;
-                    ch2EnvUp = (val & 0x08) != 0;
-                    ch2EnvPeriod = val & 7;
-                    ch2Dac = (val & 0xF8) != 0;
-                    if (!ch2Dac) ch2Enabled = false;
-                    break;
-                case 0xFF18:
-                    ch2Freq = (ch2Freq & 0x700) | val;
-                    break;
-                case 0xFF19:
-                    ch2Freq = (ch2Freq & 0xFF) | ((val & 7) << 8);
-                    ch2LenEn = (val & 0x40) != 0;
-                    if ((val & 0x80) != 0) TriggerCh2();
-                    break;
+                case 0xFF16: ch2Duty = (val >> 6) & 3; ch2Len = 64 - (val & 0x3F); break;
+                case 0xFF17: ch2EnvInit = (val >> 4) & 0x0F; ch2EnvUp = (val & 0x08) != 0; ch2EnvPeriod = val & 7; ch2Dac = (val & 0xF8) != 0; if (!ch2Dac) ch2Enabled = false; break;
+                case 0xFF18: ch2Freq = (ch2Freq & 0x700) | val; break;
+                case 0xFF19: ch2Freq = (ch2Freq & 0xFF) | ((val & 7) << 8); ch2LenEn = (val & 0x40) != 0; if ((val & 0x80) != 0) TriggerCh2(); break;
 
-                case 0xFF1A:
-                    ch3Dac = (val & 0x80) != 0;
-                    if (!ch3Dac) ch3Enabled = false;
-                    break;
-                case 0xFF1B:
-                    ch3Len = 256 - val;
-                    break;
-                case 0xFF1C:
-                    ch3VolCode = (val >> 5) & 3;
-                    break;
-                case 0xFF1D:
-                    ch3Freq = (ch3Freq & 0x700) | val;
-                    break;
-                case 0xFF1E:
-                    ch3Freq = (ch3Freq & 0xFF) | ((val & 7) << 8);
-                    ch3LenEn = (val & 0x40) != 0;
-                    if ((val & 0x80) != 0) TriggerCh3();
-                    break;
+                case 0xFF1A: ch3Dac = (val & 0x80) != 0; if (!ch3Dac) ch3Enabled = false; break;
+                case 0xFF1B: ch3Len = 256 - val; break;
+                case 0xFF1C: ch3VolCode = (val >> 5) & 3; break;
+                case 0xFF1D: ch3Freq = (ch3Freq & 0x700) | val; break;
+                case 0xFF1E: ch3Freq = (ch3Freq & 0xFF) | ((val & 7) << 8); ch3LenEn = (val & 0x40) != 0; if ((val & 0x80) != 0) TriggerCh3(); break;
 
-                case 0xFF20:
-                    ch4Len = 64 - (val & 0x3F);
-                    break;
-                case 0xFF21:
-                    ch4EnvInit = (val >> 4) & 0x0F;
-                    ch4EnvUp = (val & 0x08) != 0;
-                    ch4EnvPeriod = val & 7;
-                    ch4Dac = (val & 0xF8) != 0;
-                    if (!ch4Dac) ch4Enabled = false;
-                    break;
-                case 0xFF22:
-                    ch4Shift = (val >> 4) & 0x0F;
-                    ch4Width7 = (val & 0x08) != 0;
-                    ch4DivCode = val & 7;
-                    break;
-                case 0xFF23:
-                    ch4LenEn = (val & 0x40) != 0;
-                    if ((val & 0x80) != 0) TriggerCh4();
-                    break;
+                case 0xFF20: ch4Len = 64 - (val & 0x3F); break;
+                case 0xFF21: ch4EnvInit = (val >> 4) & 0x0F; ch4EnvUp = (val & 0x08) != 0; ch4EnvPeriod = val & 7; ch4Dac = (val & 0xF8) != 0; if (!ch4Dac) ch4Enabled = false; break;
+                case 0xFF22: ch4Shift = (val >> 4) & 0x0F; ch4Width7 = (val & 0x08) != 0; ch4DivCode = val & 7; break;
+                case 0xFF23: ch4LenEn = (val & 0x40) != 0; if ((val & 0x80) != 0) TriggerCh4(); break;
 
-                case 0xFF24:
-                    masterVolL = (val >> 4) & 7;
-                    masterVolR = val & 7;
-                    break;
-                case 0xFF25:
-                    panning = val;
-                    break;
+                case 0xFF24: masterVolL = (val >> 4) & 7; masterVolR = val & 7; break;
+                case 0xFF25: panning = val; break;
             }
         }
 
@@ -713,7 +801,6 @@ namespace GbDmgV4
             ch1Vol = ch1EnvInit;
             ch1EnvTimer = (ch1EnvPeriod == 0) ? 8 : ch1EnvPeriod;
             ch1EnvRunning = true;
-
             ch1SweepShadow = ch1Freq;
             ch1SweepTimer = (ch1SweepPeriod == 0) ? 8 : ch1SweepPeriod;
             ch1SweepEnabled = (ch1SweepPeriod != 0 || ch1SweepShift != 0);
@@ -795,23 +882,17 @@ namespace GbDmgV4
                 if (ch1EnvPeriod > 0 && ch1EnvRunning && --ch1EnvTimer <= 0)
                 {
                     ch1EnvTimer = ch1EnvPeriod;
-                    if (ch1EnvUp && ch1Vol < 15) ch1Vol++;
-                    else if (!ch1EnvUp && ch1Vol > 0) ch1Vol--;
-                    else ch1EnvRunning = false;
+                    if (ch1EnvUp && ch1Vol < 15) ch1Vol++; else if (!ch1EnvUp && ch1Vol > 0) ch1Vol--; else ch1EnvRunning = false;
                 }
                 if (ch2EnvPeriod > 0 && ch2EnvRunning && --ch2EnvTimer <= 0)
                 {
                     ch2EnvTimer = ch2EnvPeriod;
-                    if (ch2EnvUp && ch2Vol < 15) ch2Vol++;
-                    else if (!ch2EnvUp && ch2Vol > 0) ch2Vol--;
-                    else ch2EnvRunning = false;
+                    if (ch2EnvUp && ch2Vol < 15) ch2Vol++; else if (!ch2EnvUp && ch2Vol > 0) ch2Vol--; else ch2EnvRunning = false;
                 }
                 if (ch4EnvPeriod > 0 && ch4EnvRunning && --ch4EnvTimer <= 0)
                 {
                     ch4EnvTimer = ch4EnvPeriod;
-                    if (ch4EnvUp && ch4Vol < 15) ch4Vol++;
-                    else if (!ch4EnvUp && ch4Vol > 0) ch4Vol--;
-                    else ch4EnvRunning = false;
+                    if (ch4EnvUp && ch4Vol < 15) ch4Vol++; else if (!ch4EnvUp && ch4Vol > 0) ch4Vol--; else ch4EnvRunning = false;
                 }
             }
 
@@ -828,32 +909,18 @@ namespace GbDmgV4
                 if (power)
                 {
                     fsCounter += step;
-                    if (fsCounter >= 8192)
-                    {
-                        fsCounter -= 8192;
-                        StepFrameSequencer();
-                    }
+                    if (fsCounter >= 8192) { fsCounter -= 8192; StepFrameSequencer(); }
 
                     if (ch1Enabled)
                     {
                         ch1Timer -= step;
-                        while (ch1Timer <= 0)
-                        {
-                            ch1Timer += (2048 - ch1Freq) * 4;
-                            ch1DutyPos = (ch1DutyPos + 1) & 7;
-                        }
+                        while (ch1Timer <= 0) { ch1Timer += (2048 - ch1Freq) * 4; ch1DutyPos = (ch1DutyPos + 1) & 7; }
                     }
-
                     if (ch2Enabled)
                     {
                         ch2Timer -= step;
-                        while (ch2Timer <= 0)
-                        {
-                            ch2Timer += (2048 - ch2Freq) * 4;
-                            ch2DutyPos = (ch2DutyPos + 1) & 7;
-                        }
+                        while (ch2Timer <= 0) { ch2Timer += (2048 - ch2Freq) * 4; ch2DutyPos = (ch2DutyPos + 1) & 7; }
                     }
-
                     if (ch3Enabled)
                     {
                         ch3Timer -= step;
@@ -865,7 +932,6 @@ namespace GbDmgV4
                             ch3SampleByte = waveRam[ch3WavePos >> 1];
                         }
                     }
-
                     if (ch4Enabled && ch4Shift < 14)
                     {
                         ch4Timer -= step;
@@ -875,44 +941,26 @@ namespace GbDmgV4
                             ch4Timer += (p > 0) ? p : 8;
                             int xorBit = (ch4Lfsr & 1) ^ ((ch4Lfsr >> 1) & 1);
                             ch4Lfsr = (ushort)((ch4Lfsr >> 1) | (xorBit << 14));
-                            if (ch4Width7)
-                            {
-                                ch4Lfsr = (ushort)((ch4Lfsr & ~(1 << 6)) | (xorBit << 6));
-                            }
+                            if (ch4Width7) ch4Lfsr = (ushort)((ch4Lfsr & ~(1 << 6)) | (xorBit << 6));
                         }
                     }
 
                     float c1 = 0f, c2 = 0f, c3 = 0f, c4 = 0f;
-                    if (ch1Dac && EnableCh1)
-                    {
-                        int s = (ch1Enabled && DutyTable[ch1Duty, ch1DutyPos] != 0) ? ch1Vol : 0;
-                        c1 = (s / 7.5f) - 1.0f;
-                    }
-                    if (ch2Dac && EnableCh2)
-                    {
-                        int s = (ch2Enabled && DutyTable[ch2Duty, ch2DutyPos] != 0) ? ch2Vol : 0;
-                        c2 = (s / 7.5f) - 1.0f;
-                    }
+                    if (ch1Dac && EnableCh1) { int s = (ch1Enabled && DutyTable[ch1Duty, ch1DutyPos] != 0) ? ch1Vol : 0; c1 = (s / 7.5f) - 1.0f; }
+                    if (ch2Dac && EnableCh2) { int s = (ch2Enabled && DutyTable[ch2Duty, ch2DutyPos] != 0) ? ch2Vol : 0; c2 = (s / 7.5f) - 1.0f; }
                     if (ch3Dac && EnableCh3)
                     {
                         int s = 0;
                         if (ch3Enabled && ch3VolCode != 0)
                         {
                             int nib = ((ch3WavePos & 1) == 0) ? (ch3SampleByte >> 4) : (ch3SampleByte & 0x0F);
-                            if (ch3VolCode == 1) s = nib;
-                            else if (ch3VolCode == 2) s = nib >> 1;
-                            else s = nib >> 2;
+                            if (ch3VolCode == 1) s = nib; else if (ch3VolCode == 2) s = nib >> 1; else s = nib >> 2;
                         }
                         c3 = (s / 7.5f) - 1.0f;
                     }
-                    if (ch4Dac && EnableCh4)
-                    {
-                        int s = (ch4Enabled && (ch4Lfsr & 1) == 0) ? ch4Vol : 0;
-                        c4 = (s / 7.5f) - 1.0f;
-                    }
+                    if (ch4Dac && EnableCh4) { int s = (ch4Enabled && (ch4Lfsr & 1) == 0) ? ch4Vol : 0; c4 = (s / 7.5f) - 1.0f; }
 
-                    float left = 0f;
-                    float right = 0f;
+                    float left = 0f, right = 0f;
                     if ((panning & 0x10) != 0) left += c1;
                     if ((panning & 0x20) != 0) left += c2;
                     if ((panning & 0x40) != 0) left += c3;
@@ -935,17 +983,12 @@ namespace GbDmgV4
                     sampleAccum -= cyclesPerSample;
                     float inL = (mixCount > 0) ? (mixSumL / mixCount) : 0f;
                     float inR = (mixCount > 0) ? (mixSumR / mixCount) : 0f;
-                    mixSumL = 0f;
-                    mixSumR = 0f;
-                    mixCount = 0;
+                    mixSumL = 0f; mixSumR = 0f; mixCount = 0;
 
-                    float outL = inL - hpfCapL;
-                    hpfCapL = inL - outL * 0.996f;
-                    float outR = inR - hpfCapR;
-                    hpfCapR = inR - outR * 0.996f;
+                    float outL = inL - hpfCapL; hpfCapL = inL - outL * 0.996f;
+                    float outR = inR - hpfCapR; hpfCapR = inR - outR * 0.996f;
 
-                    short sL = 0;
-                    short sR = 0;
+                    short sL = 0, sR = 0;
                     if (!Muted && player != null && player.IsAvailable)
                     {
                         float gain = UserVolume * 28000.0f;
@@ -953,14 +996,10 @@ namespace GbDmgV4
                         int iR = (int)(outR * gain);
                         if (iL > 32767) iL = 32767; else if (iL < -32767) iL = -32767;
                         if (iR > 32767) iR = 32767; else if (iR < -32767) iR = -32767;
-                        sL = (short)iL;
-                        sR = (short)iR;
+                        sL = (short)iL; sR = (short)iR;
                     }
 
-                    if (player != null && player.IsAvailable)
-                    {
-                        player.PushSample(sL, sR, dropAudioIfFull);
-                    }
+                    if (player != null && player.IsAvailable) player.PushSample(sL, sR, dropAudioIfFull);
                 }
             }
         }
@@ -981,6 +1020,7 @@ namespace GbDmgV4
         private bool halted;
 
         private byte[] rom = new byte[0x8000];
+        private uint romHash = 0;
         private byte[] vram = new byte[0x2000];
         private byte[] eram = new byte[0x2000];
         private byte[] wram = new byte[0x2000];
@@ -990,7 +1030,7 @@ namespace GbDmgV4
         private byte ie;
         private byte ifReg;
 
-        private int mbcType;
+        private int mbcType; // 0=NONE, 1=MBC1, 2=MBC2, 3=MBC3, 5=MBC5
         private int romBanks = 2;
         private int ramBanks = 0;
         private bool hasBattery;
@@ -999,15 +1039,24 @@ namespace GbDmgV4
         private int ramBank = 0;
         private int mbcMode = 0;
 
+        // Seguiment de RAM modificada per auto-desat .sav en calent
+        private bool ramDirty = false;
+        private int lastRamWriteTick = 0;
+
         private int divCounter;
         private int timaCounter;
         private byte tima, tma, tac;
 
+        // Joypad: teclat + XInput combinats (actiu a nivell baix)
         private byte joySelect = 0x30;
         private byte joyDir = 0x0F;
         private byte joyBtn = 0x0F;
-        private byte pendingDir = 0x0F;
-        private byte pendingBtn = 0x0F;
+        private byte kbDir = 0x0F;
+        private byte kbBtn = 0x0F;
+        private byte padDir = 0x0F;
+        private byte padBtn = 0x0F;
+        private byte lastCombinedDir = 0x0F;
+        private byte lastCombinedBtn = 0x0F;
         private bool pendingJoyIrq = false;
 
         private byte lcdc, stat, scy, scx, ly, lyc, bgp, obp0, obp1, wy, wx;
@@ -1054,7 +1103,17 @@ namespace GbDmgV4
             ClearAllBuffers();
         }
 
-        // Accepta RGB de 24 bits (sempre positiu en PowerShell) i aplica alpha 0xFF
+        private static uint ComputeHash(byte[] data)
+        {
+            uint h = 2166136261u;
+            for (int i = 0; i < data.Length; i++)
+            {
+                h ^= data[i];
+                h *= 16777619u;
+            }
+            return h;
+        }
+
         public void SetPalette(int rgb0, int rgb1, int rgb2, int rgb3)
         {
             lock (emuLock)
@@ -1076,6 +1135,7 @@ namespace GbDmgV4
             {
                 rom = new byte[Math.Max(0x8000, data.Length)];
                 Buffer.BlockCopy(data, 0, rom, 0, data.Length);
+                romHash = ComputeHash(data);
                 romBanks = Math.Max(2, rom.Length / 0x4000);
 
                 StringBuilder sb = new StringBuilder();
@@ -1096,6 +1156,8 @@ namespace GbDmgV4
                     case 0x01: mbcType = 1; MbcName = "MBC1"; break;
                     case 0x02: mbcType = 1; MbcName = "MBC1+RAM"; break;
                     case 0x03: mbcType = 1; MbcName = "MBC1+RAM+BAT"; hasBattery = true; break;
+                    case 0x05: mbcType = 2; MbcName = "MBC2"; break;
+                    case 0x06: mbcType = 2; MbcName = "MBC2+BAT"; hasBattery = true; break;
                     case 0x0F: mbcType = 3; MbcName = "MBC3+TIMER+BAT"; hasBattery = true; break;
                     case 0x10: mbcType = 3; MbcName = "MBC3+RAM+BAT"; hasBattery = true; break;
                     case 0x11: mbcType = 3; MbcName = "MBC3"; break;
@@ -1110,16 +1172,26 @@ namespace GbDmgV4
                     default: mbcType = 1; MbcName = string.Format("0x{0:X2} (MBC1 fallback)", cartType); break;
                 }
 
-                switch (rom[0x0149])
+                if (mbcType == 2)
                 {
-                    case 0x01: ramBanks = 1; break;
-                    case 0x02: ramBanks = 1; break;
-                    case 0x03: ramBanks = 4; break;
-                    case 0x04: ramBanks = 16; break;
-                    case 0x05: ramBanks = 8; break;
-                    default: ramBanks = 0; break;
+                    ramBanks = 1;
+                    eram = new byte[512];
                 }
-                eram = new byte[Math.Max(1, ramBanks) * 0x2000];
+                else
+                {
+                    switch (rom[0x0149])
+                    {
+                        case 0x01: ramBanks = 1; break;
+                        case 0x02: ramBanks = 1; break;
+                        case 0x03: ramBanks = 4; break;
+                        case 0x04: ramBanks = 16; break;
+                        case 0x05: ramBanks = 8; break;
+                        default: ramBanks = 0; break;
+                    }
+                    eram = new byte[Math.Max(1, ramBanks) * 0x2000];
+                }
+
+                ramDirty = false;
                 RomLoaded = true;
                 ResetInternal();
             }
@@ -1132,6 +1204,22 @@ namespace GbDmgV4
                 if (!hasBattery || ramBanks == 0) return null;
                 byte[] copy = new byte[eram.Length];
                 Buffer.BlockCopy(eram, 0, copy, 0, eram.Length);
+                ramDirty = false;
+                return copy;
+            }
+        }
+
+        // Retorna la RAM nomes si s'ha modificat i fa >= idleMs des de l'ultima escriptura
+        public byte[] ConsumeDirtySaveRam(int idleMs)
+        {
+            lock (emuLock)
+            {
+                if (!hasBattery || ramBanks == 0 || !ramDirty) return null;
+                int elapsed = unchecked(Environment.TickCount - lastRamWriteTick);
+                if (elapsed < idleMs) return null;
+                byte[] copy = new byte[eram.Length];
+                Buffer.BlockCopy(eram, 0, copy, 0, eram.Length);
+                ramDirty = false;
                 return copy;
             }
         }
@@ -1143,67 +1231,161 @@ namespace GbDmgV4
                 if (saveData == null || eram == null) return;
                 int len = Math.Min(saveData.Length, eram.Length);
                 Buffer.BlockCopy(saveData, 0, eram, 0, len);
+                ramDirty = false;
             }
         }
 
-        public void Reset()
+        // ================= SAVE STATES =================
+
+        public byte[] SaveState()
         {
-            lock (emuLock) { ResetInternal(); }
+            lock (emuLock)
+            {
+                if (!RomLoaded) throw new InvalidOperationException("No hi ha cap ROM carregada.");
+
+                using (MemoryStream ms = new MemoryStream())
+                using (BinaryWriter w = new BinaryWriter(ms))
+                {
+                    w.Write((byte)'G'); w.Write((byte)'B'); w.Write((byte)'S'); w.Write((byte)'T');
+                    w.Write((int)1);
+                    w.Write(romHash);
+
+                    w.Write(A); w.Write(F); w.Write(B); w.Write(C); w.Write(D); w.Write(E); w.Write(H); w.Write(L);
+                    w.Write(SP); w.Write(PC);
+                    w.Write(ime); w.Write(eiPending); w.Write(halted);
+
+                    w.Write(vram);
+                    w.Write(eram.Length);
+                    w.Write(eram);
+                    w.Write(wram);
+                    w.Write(oam);
+                    w.Write(hram);
+                    w.Write(io);
+                    w.Write(ie); w.Write(ifReg);
+
+                    w.Write(ramEnabled); w.Write(romBank); w.Write(ramBank); w.Write(mbcMode);
+
+                    w.Write(divCounter); w.Write(timaCounter); w.Write(tima); w.Write(tma); w.Write(tac);
+                    w.Write(joySelect);
+
+                    w.Write(lcdc); w.Write(stat); w.Write(scy); w.Write(scx); w.Write(ly); w.Write(lyc);
+                    w.Write(bgp); w.Write(obp0); w.Write(obp1); w.Write(wy); w.Write(wx);
+                    w.Write(ppuCycles); w.Write(ppuMode); w.Write(winLine); w.Write(prevStatIrq); w.Write(lcdOffFrames);
+
+                    lock (frameLock)
+                    {
+                        for (int i = 0; i < frontBuffer.Length; i++) w.Write(frontBuffer[i]);
+                    }
+
+                    Audio.SaveState(w);
+
+                    w.Flush();
+                    return ms.ToArray();
+                }
+            }
         }
+
+        public void LoadState(byte[] data)
+        {
+            if (data == null || data.Length < 12)
+                throw new InvalidDataException("Fitxer de Save State no valid.");
+
+            lock (emuLock)
+            {
+                if (!RomLoaded) throw new InvalidOperationException("No hi ha cap ROM carregada.");
+
+                using (MemoryStream ms = new MemoryStream(data))
+                using (BinaryReader r = new BinaryReader(ms))
+                {
+                    if (r.ReadByte() != 'G' || r.ReadByte() != 'B' || r.ReadByte() != 'S' || r.ReadByte() != 'T')
+                        throw new InvalidDataException("Capcalera de Save State desconeguda.");
+
+                    int ver = r.ReadInt32();
+                    if (ver != 1)
+                        throw new InvalidDataException("Versio de Save State no compatible.");
+
+                    uint savedHash = r.ReadUInt32();
+                    if (savedHash != romHash)
+                        throw new InvalidOperationException("Aquest Save State pertany a una altra ROM.");
+
+                    A = r.ReadByte(); F = r.ReadByte(); B = r.ReadByte(); C = r.ReadByte();
+                    D = r.ReadByte(); E = r.ReadByte(); H = r.ReadByte(); L = r.ReadByte();
+                    SP = r.ReadUInt16(); PC = r.ReadUInt16();
+                    ime = r.ReadBoolean(); eiPending = r.ReadBoolean(); halted = r.ReadBoolean();
+
+                    byte[] tmp;
+                    tmp = r.ReadBytes(vram.Length); Buffer.BlockCopy(tmp, 0, vram, 0, vram.Length);
+                    int eramLen = r.ReadInt32();
+                    byte[] savedEram = r.ReadBytes(eramLen);
+                    Array.Clear(eram, 0, eram.Length);
+                    Buffer.BlockCopy(savedEram, 0, eram, 0, Math.Min(savedEram.Length, eram.Length));
+                    tmp = r.ReadBytes(wram.Length); Buffer.BlockCopy(tmp, 0, wram, 0, wram.Length);
+                    tmp = r.ReadBytes(oam.Length);  Buffer.BlockCopy(tmp, 0, oam, 0, oam.Length);
+                    tmp = r.ReadBytes(hram.Length); Buffer.BlockCopy(tmp, 0, hram, 0, hram.Length);
+                    tmp = r.ReadBytes(io.Length);   Buffer.BlockCopy(tmp, 0, io, 0, io.Length);
+                    ie = r.ReadByte(); ifReg = r.ReadByte();
+
+                    ramEnabled = r.ReadBoolean(); romBank = r.ReadInt32(); ramBank = r.ReadInt32(); mbcMode = r.ReadInt32();
+
+                    divCounter = r.ReadInt32(); timaCounter = r.ReadInt32();
+                    tima = r.ReadByte(); tma = r.ReadByte(); tac = r.ReadByte();
+                    joySelect = r.ReadByte();
+
+                    lcdc = r.ReadByte(); stat = r.ReadByte(); scy = r.ReadByte(); scx = r.ReadByte();
+                    ly = r.ReadByte(); lyc = r.ReadByte();
+                    bgp = r.ReadByte(); obp0 = r.ReadByte(); obp1 = r.ReadByte();
+                    wy = r.ReadByte(); wx = r.ReadByte();
+                    ppuCycles = r.ReadInt32(); ppuMode = r.ReadInt32(); winLine = r.ReadInt32();
+                    prevStatIrq = r.ReadBoolean(); lcdOffFrames = r.ReadInt32();
+
+                    lock (frameLock)
+                    {
+                        for (int i = 0; i < frontBuffer.Length; i++)
+                        {
+                            int px = r.ReadInt32();
+                            frontBuffer[i] = px;
+                            prevFrontBuffer[i] = px;
+                            backBuffer[i] = px;
+                        }
+                    }
+
+                    Audio.LoadState(r);
+
+                    if (hasBattery) { ramDirty = true; lastRamWriteTick = Environment.TickCount; }
+                }
+            }
+        }
+
+        public void Reset() { lock (emuLock) { ResetInternal(); } }
 
         private void ResetInternal()
         {
-            A = 0x01; F = 0xB0;
-            B = 0x00; C = 0x13;
-            D = 0x00; E = 0xD8;
-            H = 0x01; L = 0x4D;
-            SP = 0xFFFE;
-            PC = 0x0100;
-
-            ime = false;
-            eiPending = false;
-            halted = false;
+            A = 0x01; F = 0xB0; B = 0x00; C = 0x13; D = 0x00; E = 0xD8; H = 0x01; L = 0x4D;
+            SP = 0xFFFE; PC = 0x0100;
+            ime = false; eiPending = false; halted = false;
 
             Array.Clear(vram, 0, vram.Length);
             Array.Clear(wram, 0, wram.Length);
             Array.Clear(oam, 0, oam.Length);
             Array.Clear(hram, 0, hram.Length);
             Array.Clear(io, 0, io.Length);
+            ie = 0x00; ifReg = 0x01;
 
-            ie = 0x00;
-            ifReg = 0x01;
+            ramEnabled = false; romBank = 1; ramBank = 0; mbcMode = 0;
+            divCounter = 0xABCC; timaCounter = 0; tima = 0; tma = 0; tac = 0;
 
-            ramEnabled = false;
-            romBank = 1;
-            ramBank = 0;
-            mbcMode = 0;
-
-            divCounter = 0xABCC;
-            timaCounter = 0;
-            tima = 0; tma = 0; tac = 0;
-
-            joySelect = 0x30;
-            joyDir = 0x0F;
-            joyBtn = 0x0F;
+            joySelect = 0x30; joyDir = 0x0F; joyBtn = 0x0F;
             lock (keyLock)
             {
-                pendingDir = 0x0F;
-                pendingBtn = 0x0F;
+                kbDir = 0x0F; kbBtn = 0x0F; padDir = 0x0F; padBtn = 0x0F;
+                lastCombinedDir = 0x0F; lastCombinedBtn = 0x0F;
                 pendingJoyIrq = false;
             }
 
-            lcdc = 0x91;
-            stat = 0x00;
-            scy = 0; scx = 0;
-            ly = 0; lyc = 0;
-            bgp = 0xFC; obp0 = 0xFF; obp1 = 0xFF;
-            wy = 0; wx = 0;
-            ppuCycles = 0;
-            ppuMode = 2;
-            winLine = 0;
-            prevStatIrq = false;
-            vblankReached = false;
-            lcdOffFrames = 0;
+            lcdc = 0x91; stat = 0x00; scy = 0; scx = 0; ly = 0; lyc = 0;
+            bgp = 0xFC; obp0 = 0xFF; obp1 = 0xFF; wy = 0; wx = 0;
+            ppuCycles = 0; ppuMode = 2; winLine = 0; prevStatIrq = false;
+            vblankReached = false; lcdOffFrames = 0;
 
             Audio.Reset();
             ClearAllBuffers();
@@ -1215,11 +1397,7 @@ namespace GbDmgV4
             for (int i = 0; i < backBuffer.Length; i++) backBuffer[i] = c0;
             lock (frameLock)
             {
-                for (int i = 0; i < frontBuffer.Length; i++)
-                {
-                    frontBuffer[i] = c0;
-                    prevFrontBuffer[i] = c0;
-                }
+                for (int i = 0; i < frontBuffer.Length; i++) { frontBuffer[i] = c0; prevFrontBuffer[i] = c0; }
             }
         }
 
@@ -1236,10 +1414,7 @@ namespace GbDmgV4
         {
             lock (frameLock)
             {
-                if (!blend)
-                {
-                    Buffer.BlockCopy(frontBuffer, 0, dst, 0, dst.Length * 4);
-                }
+                if (!blend) Buffer.BlockCopy(frontBuffer, 0, dst, 0, dst.Length * 4);
                 else
                 {
                     for (int i = 0; i < dst.Length; i++)
@@ -1260,28 +1435,47 @@ namespace GbDmgV4
                 if (btn < 4)
                 {
                     byte mask = (byte)(1 << btn);
-                    bool wasReleased = (pendingDir & mask) != 0;
-                    if (pressed) pendingDir = (byte)(pendingDir & ~mask);
-                    else pendingDir = (byte)(pendingDir | mask);
-                    if (pressed && wasReleased) pendingJoyIrq = true;
+                    if (pressed) kbDir = (byte)(kbDir & ~mask);
+                    else kbDir = (byte)(kbDir | mask);
                 }
                 else if (btn < 8)
                 {
                     byte mask = (byte)(1 << (btn - 4));
-                    bool wasReleased = (pendingBtn & mask) != 0;
-                    if (pressed) pendingBtn = (byte)(pendingBtn & ~mask);
-                    else pendingBtn = (byte)(pendingBtn | mask);
-                    if (pressed && wasReleased) pendingJoyIrq = true;
+                    if (pressed) kbBtn = (byte)(kbBtn & ~mask);
+                    else kbBtn = (byte)(kbBtn | mask);
                 }
+                UpdateJoyIrqLocked();
             }
+        }
+
+        public void SetGamepadState(byte dirMask, byte btnMask)
+        {
+            lock (keyLock)
+            {
+                padDir = (byte)(dirMask & 0x0F);
+                padBtn = (byte)(btnMask & 0x0F);
+                UpdateJoyIrqLocked();
+            }
+        }
+
+        private void UpdateJoyIrqLocked()
+        {
+            byte combDir = (byte)(kbDir & padDir);
+            byte combBtn = (byte)(kbBtn & padBtn);
+            if (((lastCombinedDir & ~combDir) != 0) || ((lastCombinedBtn & ~combBtn) != 0))
+            {
+                pendingJoyIrq = true;
+            }
+            lastCombinedDir = combDir;
+            lastCombinedBtn = combBtn;
         }
 
         private void SyncInput()
         {
             lock (keyLock)
             {
-                joyDir = pendingDir;
-                joyBtn = pendingBtn;
+                joyDir = lastCombinedDir;
+                joyBtn = lastCombinedBtn;
                 if (pendingJoyIrq)
                 {
                     ifReg |= 0x10;
@@ -1357,6 +1551,7 @@ namespace GbDmgV4
             if (addr < 0xC000)
             {
                 if (!ramEnabled || ramBanks == 0) return 0xFF;
+                if (mbcType == 2) return (byte)(0xF0 | (eram[addr & 0x01FF] & 0x0F));
                 if (mbcType == 3 && ramBank >= 0x08) return 0x00;
                 int rb = (mbcType == 1 && mbcMode == 0) ? 0 : (ramBank % ramBanks);
                 return eram[rb * 0x2000 + (addr - 0xA000)];
@@ -1377,9 +1572,16 @@ namespace GbDmgV4
             if (addr < 0xC000)
             {
                 if (!ramEnabled || ramBanks == 0) return;
+                if (mbcType == 2)
+                {
+                    eram[addr & 0x01FF] = (byte)(val & 0x0F);
+                    if (hasBattery) { ramDirty = true; lastRamWriteTick = Environment.TickCount; }
+                    return;
+                }
                 if (mbcType == 3 && ramBank >= 0x08) return;
                 int rb = (mbcType == 1 && mbcMode == 0) ? 0 : (ramBank % ramBanks);
                 eram[rb * 0x2000 + (addr - 0xA000)] = val;
+                if (hasBattery) { ramDirty = true; lastRamWriteTick = Environment.TickCount; }
                 return;
             }
             if (addr < 0xE000) { wram[addr - 0xC000] = val; return; }
@@ -1401,6 +1603,14 @@ namespace GbDmgV4
                 else if (addr < 0x4000) { int b = val & 0x1F; romBank = (b == 0) ? 1 : b; }
                 else if (addr < 0x6000) ramBank = val & 0x03;
                 else mbcMode = val & 0x01;
+            }
+            else if (mbcType == 2)
+            {
+                if (addr < 0x4000)
+                {
+                    if ((addr & 0x0100) == 0) ramEnabled = ((val & 0x0F) == 0x0A);
+                    else { int b = val & 0x0F; romBank = (b == 0) ? 1 : b; }
+                }
             }
             else if (mbcType == 3)
             {
@@ -1529,10 +1739,7 @@ namespace GbDmgV4
             {
                 if (ppuCycles < 80) { if (ppuMode != 2) { ppuMode = 2; UpdateStatIrq(); } }
                 else if (ppuCycles < 252) { if (ppuMode != 3) { ppuMode = 3; UpdateStatIrq(); } }
-                else if (ppuCycles < 456)
-                {
-                    if (ppuMode != 0) { ppuMode = 0; RenderScanline(); UpdateStatIrq(); }
-                }
+                else if (ppuCycles < 456) { if (ppuMode != 0) { ppuMode = 0; RenderScanline(); UpdateStatIrq(); } }
                 else
                 {
                     ppuCycles -= 456;
@@ -1901,14 +2108,12 @@ namespace GbDmgV4
             {
                 int s = Math.Min(cw / 160, ch / 144);
                 if (s < 1) s = 1;
-                dw = 160 * s;
-                dh = 144 * s;
+                dw = 160 * s; dh = 144 * s;
             }
             else
             {
                 double s = Math.Min(cw / 160.0, ch / 144.0);
-                dw = (int)Math.Round(160 * s);
-                dh = (int)Math.Round(144 * s);
+                dw = (int)Math.Round(160 * s); dh = (int)Math.Round(144 * s);
             }
 
             int dx = (cw - dw) / 2;
@@ -1922,11 +2127,7 @@ namespace GbDmgV4
             g.DrawImage(displayBitmap, dx, dy, dw, dh);
         }
 
-        protected override void OnResize(EventArgs e)
-        {
-            base.OnResize(e);
-            this.Invalidate();
-        }
+        protected override void OnResize(EventArgs e) { base.OnResize(e); this.Invalidate(); }
 
         protected override void Dispose(bool disposing)
         {
@@ -1941,21 +2142,24 @@ namespace GbDmgV4
         private readonly Emulator emu;
         private readonly GbCanvas canvas;
         private readonly WaveOutPlayer audio;
+        public readonly XInputReader Gamepad;
         private Thread thread;
         private volatile bool running;
         private int paintPending;
 
         public volatile bool Paused = false;
-        public volatile bool Turbo = false;
+        public volatile bool KeyboardTurbo = false;
+        public volatile bool ActiveTurbo = false;
         public volatile bool VSync = true;
         public volatile bool FrameBlend = true;
         public volatile int CurrentFps = 0;
 
-        public EmulatorRunner(Emulator emu, GbCanvas canvas, WaveOutPlayer audio)
+        public EmulatorRunner(Emulator emu, GbCanvas canvas, WaveOutPlayer audio, XInputReader gamepad)
         {
             this.emu = emu;
             this.canvas = canvas;
             this.audio = audio;
+            this.Gamepad = gamepad;
         }
 
         public void Start()
@@ -2017,9 +2221,18 @@ namespace GbDmgV4
 
             while (running)
             {
+                byte pDir, pBtn;
+                bool padTurbo = false;
+                if (Gamepad != null)
+                {
+                    Gamepad.Poll(out pDir, out pBtn, out padTurbo);
+                    emu.SetGamepadState(pDir, pBtn);
+                }
+
                 if (!emu.RomLoaded || Paused)
                 {
                     if (audio != null) audio.FlushSilence();
+                    ActiveTurbo = false;
                     Thread.Sleep(16);
                     nextFrameMs = sw.Elapsed.TotalMilliseconds;
                     CurrentFps = 0;
@@ -2028,7 +2241,10 @@ namespace GbDmgV4
                     continue;
                 }
 
-                if (Turbo)
+                bool isTurbo = KeyboardTurbo || padTurbo;
+                ActiveTurbo = isTurbo;
+
+                if (isTurbo)
                 {
                     emu.Audio.SetRateSkew(1.0);
                     emu.RunFrame(true);
@@ -2086,13 +2302,22 @@ namespace GbDmgV4
     }
 }
 '@
-    Add-Type -TypeDefinition $csharpCode -Language CSharp -ReferencedAssemblies $refAssemblies
+    try {
+        Add-Type -TypeDefinition $csharpCode -Language CSharp -ReferencedAssemblies $refAssemblies -ErrorAction Stop
+    }
+    catch {
+        [System.Windows.Forms.MessageBox]::Show(
+            "Error compilant el nucli C#:`n$($_.Exception.Message)",
+            "Error de compilacio", "OK", "Error"
+        ) | Out-Null
+        return
+    }
 }
 
 # --- Inicialitzacio DPI i rellotge ---
-try { [GbDmgV4.NativeMethods]::SetProcessDPIAware() | Out-Null } catch {}
+try { [GbDmgV5.NativeMethods]::SetProcessDPIAware() | Out-Null } catch {}
 [System.Windows.Forms.Application]::EnableVisualStyles()
-[GbDmgV4.NativeMethods]::timeBeginPeriod(1) | Out-Null
+[GbDmgV5.NativeMethods]::timeBeginPeriod(1) | Out-Null
 
 # --- Paletes de color (RGB 24-bit positius, 100% compatible amb PS 5.1 i 7+) ---
 $palettes = @(
@@ -2102,11 +2327,20 @@ $palettes = @(
     @{ Name = "Blanc i Negre";    Colors = @(0xFFFFFF, 0xAAAAAA, 0x555555, 0x000000) }
 )
 
-$script:audio = New-Object GbDmgV4.WaveOutPlayer
-$script:emu = New-Object GbDmgV4.Emulator($script:audio)
-$script:canvas = New-Object GbDmgV4.GbCanvas
-$script:runner = New-Object GbDmgV4.EmulatorRunner($script:emu, $script:canvas, $script:audio)
+$script:audio = New-Object GbDmgV5.WaveOutPlayer
+$script:gamepad = New-Object GbDmgV5.XInputReader
+$script:emu = New-Object GbDmgV5.Emulator($script:audio)
+$script:canvas = New-Object GbDmgV5.GbCanvas
+$script:runner = New-Object GbDmgV5.EmulatorRunner($script:emu, $script:canvas, $script:audio, $script:gamepad)
 $script:currentRomPath = ""
+$script:stateSlot = 1
+$script:baseStatusText = "Arrossega una ROM .gb o ves a Arxiu -> Obrir ROM"
+$script:toastUntil = [DateTime]::MinValue
+
+function Show-StatusToast([string]$text, [int]$seconds = 2) {
+    $statusLabel.Text = $text
+    $script:toastUntil = [DateTime]::Now.AddSeconds($seconds)
+}
 
 function Set-GbPalette([int]$index) {
     $p = $palettes[$index].Colors
@@ -2114,30 +2348,83 @@ function Set-GbPalette([int]$index) {
     $script:runner.ForceRepaint()
 }
 
-function Save-BatteryRam {
-    if ($script:currentRomPath -and $script:emu.HasBattery) {
-        $ram = $script:emu.GetSaveRam()
-        if ($null -ne $ram) {
-            $savPath = [System.IO.Path]::ChangeExtension($script:currentRomPath, ".sav")
-            try { [System.IO.File]::WriteAllBytes($savPath, $ram) } catch {}
+function Save-BatteryRam([bool]$onlyIfDirty = $false) {
+    if (-not $script:currentRomPath -or -not $script:emu.HasBattery) { return }
+    $ram = if ($onlyIfDirty) { $script:emu.ConsumeDirtySaveRam(1500) } else { $script:emu.GetSaveRam() }
+    if ($null -ne $ram) {
+        $savPath = [System.IO.Path]::ChangeExtension($script:currentRomPath, ".sav")
+        try {
+            [System.IO.File]::WriteAllBytes($savPath, $ram)
+            if ($onlyIfDirty) { Show-StatusToast "Partida desada (.sav)" 2 }
         }
+        catch {}
     }
+}
+
+function Get-StatePath([int]$slot) {
+    if (-not $script:currentRomPath) { return "" }
+    return [System.IO.Path]::ChangeExtension($script:currentRomPath, ".st$slot")
+}
+
+function Save-CurrentState {
+    if (-not $script:emu.RomLoaded -or -not $script:currentRomPath) { return }
+    try {
+        $bytes = $script:emu.SaveState()
+        $path = Get-StatePath $script:stateSlot
+        [System.IO.File]::WriteAllBytes($path, $bytes)
+        Show-StatusToast "Save State desat al Slot $($script:stateSlot)" 2
+    }
+    catch {
+        Show-StatusToast "Error desant Save State: $($_.Exception.Message)" 3
+    }
+}
+
+function Load-CurrentState {
+    if (-not $script:emu.RomLoaded -or -not $script:currentRomPath) { return }
+    $path = Get-StatePath $script:stateSlot
+    if (-not (Test-Path -LiteralPath $path)) {
+        Show-StatusToast "No hi ha cap Save State al Slot $($script:stateSlot)" 2
+        return
+    }
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($path)
+        $script:emu.LoadState($bytes)
+        $script:runner.ForceRepaint()
+        Show-StatusToast "Save State carregat del Slot $($script:stateSlot)" 2
+    }
+    catch {
+        Show-StatusToast "Error carregant Slot $($script:stateSlot): $($_.Exception.Message)" 3
+    }
+}
+
+function Select-StateSlot([int]$slot) {
+    $script:stateSlot = $slot
+    for ($i = 0; $i -lt $slotItems.Count; $i++) {
+        $slotItems[$i].Checked = (($i + 1) -eq $slot)
+    }
+    $path = Get-StatePath $slot
+    $exists = if ($path -and (Test-Path -LiteralPath $path)) { "ocupat" } else { "buit" }
+    Show-StatusToast "Slot de Save State: $slot ($exists)" 2
 }
 
 function Load-GbRom([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) { return }
-    Save-BatteryRam
+    Save-BatteryRam $false
     try {
         $bytes = [System.IO.File]::ReadAllBytes($path)
         $script:emu.LoadRom($bytes)
         $script:currentRomPath = $path
         $savPath = [System.IO.Path]::ChangeExtension($path, ".sav")
+        $savMsg = ""
         if ($script:emu.HasBattery -and (Test-Path -LiteralPath $savPath)) {
             $script:emu.LoadSaveRam([System.IO.File]::ReadAllBytes($savPath))
+            $savMsg = " (.sav carregat)"
         }
         $script:runner.Paused = $false
         $form.Text = "Game Boy DMG - $($script:emu.RomTitle)"
-        $statusLabel.Text = "$($script:emu.RomTitle) [$($script:emu.MbcName)]"
+        $script:baseStatusText = "$($script:emu.RomTitle) [$($script:emu.MbcName)]"
+        if ($savMsg) { Show-StatusToast "$($script:baseStatusText)$savMsg" 3 }
+        else { $statusLabel.Text = $script:baseStatusText }
     }
     catch {
         [System.Windows.Forms.MessageBox]::Show("Error carregant la ROM:`n$($_.Exception.Message)", "Error", "OK", "Error") | Out-Null
@@ -2158,10 +2445,30 @@ $menuStrip = New-Object System.Windows.Forms.MenuStrip
 $mFile = New-Object System.Windows.Forms.ToolStripMenuItem("&Arxiu")
 $miOpen = New-Object System.Windows.Forms.ToolStripMenuItem("&Obrir ROM (.gb)...")
 $miOpen.ShortcutKeys = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::O
+$miSaveState = New-Object System.Windows.Forms.ToolStripMenuItem("Desar Save State (F9)")
+$miLoadState = New-Object System.Windows.Forms.ToolStripMenuItem("Carregar Save State (F10)")
+$mSlot = New-Object System.Windows.Forms.ToolStripMenuItem("Ranura Save State (1-5)")
+$slotItems = @()
+for ($s = 1; $s -le 5; $s++) {
+    $si = New-Object System.Windows.Forms.ToolStripMenuItem("Slot $s")
+    $si.Tag = $s
+    $si.Checked = ($s -eq 1)
+    $si.Add_Click({ param($sender, $e) Select-StateSlot $sender.Tag })
+    $mSlot.DropDownItems.Add($si) | Out-Null
+    $slotItems += $si
+}
 $miReset = New-Object System.Windows.Forms.ToolStripMenuItem("&Reiniciar (R)")
 $miPause = New-Object System.Windows.Forms.ToolStripMenuItem("&Pausa (P)")
 $miExit = New-Object System.Windows.Forms.ToolStripMenuItem("&Sortir")
-$mFile.DropDownItems.AddRange(@($miOpen, $miReset, $miPause, (New-Object System.Windows.Forms.ToolStripSeparator), $miExit))
+$mFile.DropDownItems.AddRange(@(
+    $miOpen,
+    (New-Object System.Windows.Forms.ToolStripSeparator),
+    $miSaveState, $miLoadState, $mSlot,
+    (New-Object System.Windows.Forms.ToolStripSeparator),
+    $miReset, $miPause,
+    (New-Object System.Windows.Forms.ToolStripSeparator),
+    $miExit
+))
 
 $mVideo = New-Object System.Windows.Forms.ToolStripMenuItem("&Video")
 $miBlend = New-Object System.Windows.Forms.ToolStripMenuItem("LCD Ghosting / Anti-parpelleig (F5)")
@@ -2176,7 +2483,6 @@ $mVideo.DropDownItems.AddRange(@($miBlend, $miIntScale, $miVSync, $miSmooth))
 
 $mAudio = New-Object System.Windows.Forms.ToolStripMenuItem("A&udio")
 $miMute = New-Object System.Windows.Forms.ToolStripMenuItem("Silenciar (M)")
-$miMute.Checked = $false
 $miVolUp = New-Object System.Windows.Forms.ToolStripMenuItem("Pujar volum (+)")
 $miVolDown = New-Object System.Windows.Forms.ToolStripMenuItem("Baixar volum (-)")
 $miCh1 = New-Object System.Windows.Forms.ToolStripMenuItem("Canal 1: Pulse + Sweep"); $miCh1.Checked = $true
@@ -2201,41 +2507,61 @@ for ($i = 0; $i -lt $palettes.Count; $i++) {
     $mPal.DropDownItems.Add($item) | Out-Null
 }
 
-$mHelp = New-Object System.Windows.Forms.ToolStripMenuItem("&Controls")
-$mHelp.Add_Click({
+$mCtrl = New-Object System.Windows.Forms.ToolStripMenuItem("&Controls")
+$miSwapAB = New-Object System.Windows.Forms.ToolStripMenuItem("Comandament estil Nintendo (B=A, A=B)")
+$miSwapAB.Checked = $false
+$miHelp = New-Object System.Windows.Forms.ToolStripMenuItem("Veure controls i dreceres...")
+$mCtrl.DropDownItems.AddRange(@($miSwapAB, (New-Object System.Windows.Forms.ToolStripSeparator), $miHelp))
+
+$miSwapAB.Add_Click({
+    $script:gamepad.SwapAB = -not $script:gamepad.SwapAB
+    $miSwapAB.Checked = $script:gamepad.SwapAB
+})
+
+$miHelp.Add_Click({
     $msg = @"
-Controls de teclat:
+Teclat:
   Creueta (D-Pad) : Fletxes o WASD
-  Boto A          : Z o J
-  Boto B          : X o K
-  Start           : Enter
-  Select          : Shift o Backspace
+  Boto A / B      : Z, J  /  X, K
+  Start / Select  : Enter / Shift o Backspace
   Turbo (x3)      : Mantenir Espai
   Pausa / Reset   : P / R
 
-Audio:
-  M       : Silenciar / Activar so
-  + / -   : Pujar / Baixar volum
+Comandament XInput (Xbox / compatible):
+  Creueta         : D-Pad o Stick esquerre
+  Boto A / B      : A, Y / B, X  (invertible al menu Controls)
+  Start / Select  : Start / Back (View)
+  Turbo (x3)      : Gatell dret (RT) o RB
 
-Video:
-  F1 - F4 : Paletes de color
-  F5      : LCD Ghosting (anti-parpelleig 30Hz)
-  F6      : Escalat enter exacte
-  F7      : VSync (DwmFlush)
-  F8      : Filtre bilineal / pixels nitids
+Save States i Bateria:
+  F9 / F10        : Desar / Carregar Save State
+  1 - 5           : Triar ranura (.st1 - .st5)
+  Partides (.sav) : Auto-desat i carrega automatica
+
+Video i Audio:
+  F1-F4 Paletes | F5 LCD | F6 Enter | F7 VSync | F8 Suau
+  M Silenci     | + / - Volum
 "@
     [System.Windows.Forms.MessageBox]::Show($msg, "Controls Game Boy DMG", "OK", "Information") | Out-Null
 })
 
-$menuStrip.Items.AddRange(@($mFile, $mVideo, $mAudio, $mPal, $mHelp))
+$menuStrip.Items.AddRange(@($mFile, $mVideo, $mAudio, $mPal, $mCtrl))
 $form.MainMenuStrip = $menuStrip
 
-# Barra d'estat
+# Barra d'estat (tema fosc amb alt contrast)
 $statusStrip = New-Object System.Windows.Forms.StatusStrip
-$statusLabel = New-Object System.Windows.Forms.ToolStripStatusLabel("Arrossega una ROM .gb o ves a Arxiu -> Obrir ROM")
+$statusStrip.BackColor = [System.Drawing.Color]::FromArgb(30, 30, 30)
+$statusStrip.ForeColor = [System.Drawing.Color]::Gainsboro
+$statusStrip.SizingGrip = $false
+
+$statusLabel = New-Object System.Windows.Forms.ToolStripStatusLabel($script:baseStatusText)
 $statusLabel.Spring = $true
 $statusLabel.TextAlign = "MiddleLeft"
+$statusLabel.ForeColor = [System.Drawing.Color]::Gainsboro
+
 $fpsLabel = New-Object System.Windows.Forms.ToolStripStatusLabel("0 FPS")
+$fpsLabel.ForeColor = [System.Drawing.Color]::White
+
 $statusStrip.Items.AddRange(@($statusLabel, $fpsLabel))
 
 $form.Controls.Add($script:canvas)
@@ -2275,6 +2601,8 @@ $miOpen.Add_Click({
     $ofd.Filter = "Game Boy ROMs (*.gb;*.gbc)|*.gb;*.gbc|Tots els fitxers (*.*)|*.*"
     if ($ofd.ShowDialog() -eq "OK") { Load-GbRom $ofd.FileName }
 })
+$miSaveState.Add_Click({ Save-CurrentState })
+$miLoadState.Add_Click({ Load-CurrentState })
 $miReset.Add_Click({ if ($script:emu.RomLoaded) { $script:emu.Reset() } })
 $miPause.Add_Click({ $script:runner.Paused = -not $script:runner.Paused })
 $miExit.Add_Click({ $form.Close() })
@@ -2315,7 +2643,7 @@ $form.Add_KeyDown({
         return
     }
     switch ($e.KeyCode) {
-        ([System.Windows.Forms.Keys]::Space)    { $script:runner.Turbo = $true; $e.SuppressKeyPress = $true }
+        ([System.Windows.Forms.Keys]::Space)    { $script:runner.KeyboardTurbo = $true; $e.SuppressKeyPress = $true }
         ([System.Windows.Forms.Keys]::P)        { $script:runner.Paused = -not $script:runner.Paused }
         ([System.Windows.Forms.Keys]::R)        { if ($script:emu.RomLoaded) { $script:emu.Reset() } }
         ([System.Windows.Forms.Keys]::M)        { Toggle-Mute }
@@ -2331,6 +2659,13 @@ $form.Add_KeyDown({
         ([System.Windows.Forms.Keys]::F6)       { Toggle-IntScale }
         ([System.Windows.Forms.Keys]::F7)       { Toggle-VSync }
         ([System.Windows.Forms.Keys]::F8)       { Toggle-Smooth }
+        ([System.Windows.Forms.Keys]::F9)       { Save-CurrentState; $e.Handled = $true; $e.SuppressKeyPress = $true }
+        ([System.Windows.Forms.Keys]::F10)      { Load-CurrentState; $e.Handled = $true; $e.SuppressKeyPress = $true }
+        ([System.Windows.Forms.Keys]::D1)       { Select-StateSlot 1 }
+        ([System.Windows.Forms.Keys]::D2)       { Select-StateSlot 2 }
+        ([System.Windows.Forms.Keys]::D3)       { Select-StateSlot 3 }
+        ([System.Windows.Forms.Keys]::D4)       { Select-StateSlot 4 }
+        ([System.Windows.Forms.Keys]::D5)       { Select-StateSlot 5 }
     }
 })
 
@@ -2342,7 +2677,7 @@ $form.Add_KeyUp({
         return
     }
     if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Space) {
-        $script:runner.Turbo = $false
+        $script:runner.KeyboardTurbo = $false
         $e.SuppressKeyPress = $true
     }
 })
@@ -2350,7 +2685,16 @@ $form.Add_KeyUp({
 $uiTimer = New-Object System.Windows.Forms.Timer
 $uiTimer.Interval = 500
 $uiTimer.Add_Tick({
-    $tag = if ($script:runner.Paused) { " [PAUSA]" } elseif ($script:runner.Turbo) { " [TURBO]" } else { "" }
+    # Auto-desat de RAM amb bateria (.sav) en calent
+    Save-BatteryRam $true
+
+    # Restaura el text base de la barra d'estat quan caduca el missatge temporal
+    if ($script:toastUntil -ne [DateTime]::MinValue -and [DateTime]::Now -ge $script:toastUntil) {
+        $script:toastUntil = [DateTime]::MinValue
+        $statusLabel.Text = $script:baseStatusText
+    }
+
+    $tag = if ($script:runner.Paused) { " [PAUSA]" } elseif ($script:runner.ActiveTurbo) { " [TURBO]" } else { "" }
     $volPct = [int][Math]::Round($script:emu.Audio.UserVolume * 100)
     $pk = $script:audio.RecentPeak
     $script:audio.RecentPeak = 0
@@ -2368,7 +2712,9 @@ $uiTimer.Add_Tick({
         $sig = if ($pk -gt 50) { " [SO]" } else { "" }
         $volStr = "Vol $volPct%$sig"
     }
-    $fpsLabel.Text = "$($script:runner.CurrentFps) FPS$tag  |  $volStr"
+
+    $padStr = if ($script:gamepad.Connected) { "  |  Pad$($script:gamepad.ConnectedIndex + 1)" } else { "" }
+    $fpsLabel.Text = "$($script:runner.CurrentFps) FPS$tag  |  S$($script:stateSlot)  |  $volStr$padStr"
 })
 
 $form.Add_Shown({
@@ -2382,13 +2728,13 @@ $form.Add_Shown({
 $form.Add_FormClosing({
     $uiTimer.Stop()
     $script:runner.Stop()
-    Save-BatteryRam
+    Save-BatteryRam $false
 })
 
 $form.Add_FormClosed({
     $script:audio.Dispose()
     $script:canvas.Dispose()
-    [GbDmgV4.NativeMethods]::timeEndPeriod(1) | Out-Null
+    [GbDmgV5.NativeMethods]::timeEndPeriod(1) | Out-Null
 })
 
 [void]$form.ShowDialog()
