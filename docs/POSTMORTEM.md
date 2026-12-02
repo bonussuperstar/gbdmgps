@@ -24,7 +24,42 @@ flowchart LR
 | Versió | Espai de noms | Objectiu principal | Millora clau | Problema crític detectat |
 | :--- | :--- | :--- | :--- | :--- |
 | **v1** | `GbDmg` | Prova de concepte funcional | CPU SM83 + PPU + MBC1/3/5 en un sol `.ps1` | Tremolor sever, *tearing* i *judder* de vídeo |
-| **v2** | `GbDmgV2` | Vídeo sòlid a 60 FPS | Fil C# dedicat, doble *buffer* a VBlank, `DwmFlush`, `GbCanvas` | Error de *cast* `[uint32]` a `$palettes` (sense àudio) \vert{} \vert{} **v3** \vert{} `GbDmgV3` \vert{} Integrar APU de 4 canals \vert{} Síntesi completa + `waveOut` + Dynamic Rate Control \vert{} Àudio mut per `CALLBACK_EVENT` i manca de diagnòstic \vert{} \vert{} **v4** \vert{} `GbDmgV4` \vert{} Àudio fiable i observable \vert{} `CALLBACK_NULL`, to 440 Hz, telemetria, paletes RGB 24-bit \vert{} Sense gamepad, sense Save States i `.sav` només en sortir \vert{} \vert{} **v5** \vert{} `GbDmgV5` \vert{} Emulador complet d'ús diari \vert{} XInput, Save States (5 ranures), MBC2, auto-desat `.sav` \vert{} Error `CS0165` silenciós a `Add-Type` i barra d'estat il·legible \vert{}  ---  ## v1 (`GbDmg`) — El prototip mínim viable  * **Què pretenia:** Demostrar que una consola real de 8 bits (4,19 MHz) es pot emular a velocitat completa dins d'un únic fitxer `.ps1` sense DLL externes, delegant el nucli a C# compilat al vol (`Add-Type`) i deixant WinForms a PowerShell. * **Què feia:** * CPU Sharp SM83 completa (256 *opcodes* base + 256 `0xCB`, `DAA`, `HALT`, retard d'`EI` i les 5 interrupcions). * PPU per *scanline* (160×144) amb *Background*, *Window*, 40 *Sprites* (8×8 / 8×16, prioritat DMG) i OAM DMA (`0xFF46`). * Controladors de cartutx ROM-Only, MBC1, MBC3 (sense RTC) i MBC5, més càrrega/desat de `.sav` en obrir i tancar. * Interfície WinForms amb arrossegar i deixar anar, 4 paletes (`F1`–`F4`), pausa, reinici i turbo (`Espai`). Registres d'APU mapejats com a *stubs* muts. * **Què va fallar (Postmortem):** En provar-lo amb *Tetris*, la imatge tremolava de forma molt incòmoda per **quatre causes acumulades**: 1. **Sense sincronització a VBlank:** `RunFrame()` comptava 70.224 cicles fixos escrivint sobre un únic `FrameBuffer`. Quan un joc apagava breument l'LCD per escriure a VRAM, `LY` tornava a 0 però el comptador seguia, partint els fotogrames (*tearing*) i provocant flaixos blancs amb `ClearScreen()`. 2. **`WM_TIMER` + PowerShell al camí calent:** `System.Windows.Forms.Timer` té granularitat de ~15,6 ms i baixa prioritat. A més, cada fotograma passava per PowerShell fent `Bitmap.LockBits()` i `Marshal.Copy()`, generant *judder* constant. 3. **Escalat no enter amb *Nearest Neighbor*:** amb High-DPI, la finestra quedava a un factor decimal (p. ex. `3,88×`), creant píxels d'amplades desiguals que vibraven en fer *scroll*. 4. **Parpelleig real de 30 Hz:** els sprites alternats de la Game Boy parpellejaven molt en un monitor modern sense la inèrcia de l'LCD original.  ---  ## v2 (`GbDmgV2`) — Arquitectura multifil i vídeo estable  * **Què pretenia:** Eliminar d'arrel els defectes visuals de la `v1` i treure PowerShell del bucle de 60 FPS. * **Millores respecte a v1:** * **Doble *buffer* sincronitzat a VBlank (`LY == 144`):** la PPU pinta en un `backBuffer` i només fa `CommitFrame()` quan la pantalla està completa. S'afegeix tolerància de 3 fotogrames (`lcdOffFrames`) abans d'esborrar la pantalla si el joc apaga l'LCD. * **Fil dedicat en C# (`EmulatorRunner`):** bucle d'alta prioritat desacoblat de la UI, amb repintat controlat per `Interlocked.Exchange` perquè no s'encolin fotogrames pendents. * **VSync real amb `DwmFlush()` (`dwmapi.dll`):** sincronitzat amb el compositor de Windows (60, 120 o 144 Hz). * **Control natiu `GbCanvas`:** `Bitmap` apuntant directament a un array `int[]` fixat en memòria (`GCHandleType.Pinned`) amb `ControlStyles.Opaque`. Zero `LockBits`, zero `Marshal.Copy`, zero esborrat de fons. * **Controls de vídeo en calent:** `F5` *LCD Ghosting* (fusió 50/50 *bitwise* amb el fotograma anterior), `F6` escalat enter exacte, `F7` VSync, `F8` filtre bilineal i mida inicial exacta a 4× sumant l'alçada real del menú i la barra d'estat. * **Què va fallar (Postmortem):** * L'efecte tremolorós va desaparèixer per complet i el moviment va passar a ser totalment estable. * **Error introduït:** en reescriure `$palettes` amb `[uint32]0xFFE0F8D0`, PowerShell avaluava el literal hexadecimal de 32 bits (bit de signe a 1) com a `Int32` negatiu (`-2033456`) i llençava `InvalidCastIConvertible` en convertir-lo a `UInt32`. Continuava sense àudio.
+| **v2** | `GbDmgV2` | Vídeo sòlid a 60 FPS | Fil C# dedicat, doble *buffer* a VBlank, `DwmFlush`, `GbCanvas` | Error de *cast* `[uint32]` a la definició de paletes (sense àudio) |
+| **v3** | `GbDmgV3` | Integrar APU de 4 canals | Síntesi completa + `waveOut` + Dynamic Rate Control | Àudio mut per `CALLBACK_EVENT` i manca de diagnòstic |
+| **v4** | `GbDmgV4` | Àudio fiable i observable | `CALLBACK_NULL`, to 440 Hz, telemetria, paletes RGB 24-bit | Sense gamepad, sense Save States i `.sav` només en sortir |
+| **v5** | `GbDmgV5` | Emulador complet d'ús diari | XInput, Save States (5 ranures), MBC2, auto-desat `.sav` | Error `CS0165` silenciós a `Add-Type` i barra d'estat il·legible |
+
+---
+
+## v1 (`GbDmg`) — El prototip mínim viable
+
+* **Què pretenia:** Demostrar que una consola real de 8 bits (4,19 MHz) es pot emular a velocitat completa dins d'un únic fitxer `.ps1` sense DLL externes, delegant el nucli a C# compilat al vol (`Add-Type`) i deixant WinForms a PowerShell.
+* **Què feia:**
+  * CPU Sharp SM83 completa (256 *opcodes* base + 256 `0xCB`, `DAA`, `HALT`, retard d'`EI` i les 5 interrupcions).
+  * PPU per *scanline* (160×144) amb *Background*, *Window*, 40 *Sprites* (8×8 / 8×16, prioritat DMG) i OAM DMA (`0xFF46`).
+  * Controladors de cartutx ROM-Only, MBC1, MBC3 (sense RTC) i MBC5, més càrrega/desat de `.sav` en obrir i tancar.
+  * Interfície WinForms amb arrossegar i deixar anar, 4 paletes (`F1`–`F4`), pausa, reinici i turbo (`Espai`). Registres d'APU mapejats com a *stubs* muts.
+* **Què va fallar (Postmortem):**
+  En provar-lo amb *Tetris*, la imatge tremolava de forma molt incòmoda per **quatre causes acumulades**:
+  1. **Sense sincronització a VBlank:** `RunFrame()` comptava 70.224 cicles fixos escrivint sobre un únic `FrameBuffer`. Quan un joc apagava breument l'LCD per escriure a VRAM, `LY` tornava a 0 però el comptador seguia, partint els fotogrames (*tearing*) i provocant flaixos blancs amb `ClearScreen()`.
+  2. **`WM_TIMER` + PowerShell al camí calent:** `System.Windows.Forms.Timer` té granularitat de ~15,6 ms i baixa prioritat. A més, cada fotograma passava per PowerShell fent `Bitmap.LockBits()` i `Marshal.Copy()`, generant *judder* constant.
+  3. **Escalat no enter amb *Nearest Neighbor*:** amb High-DPI, la finestra quedava a un factor decimal (p. ex. `3,88×`), creant píxels d'amplades desiguals que vibraven en fer *scroll*.
+  4. **Parpelleig real de 30 Hz:** els sprites alternats de la Game Boy parpellejaven molt en un monitor modern sense la inèrcia de l'LCD original.
+
+---
+
+## v2 (`GbDmgV2`) — Arquitectura multifil i vídeo estable
+
+* **Què pretenia:** Eliminar d'arrel els defectes visuals de la `v1` i treure PowerShell del bucle de 60 FPS.
+* **Millores respecte a v1:**
+  * **Doble *buffer* sincronitzat a VBlank (`LY == 144`):** la PPU pinta en un `backBuffer` i només fa `CommitFrame()` quan la pantalla està completa. S'afegeix tolerància de 3 fotogrames (`lcdOffFrames`) abans d'esborrar la pantalla si el joc apaga l'LCD.
+  * **Fil dedicat en C# (`EmulatorRunner`):** bucle d'alta prioritat desacoblat de la UI, amb repintat controlat per `Interlocked.Exchange` perquè no s'encolin fotogrames pendents.
+  * **VSync real amb `DwmFlush()` (`dwmapi.dll`):** sincronitzat amb el compositor de Windows (60, 120 o 144 Hz).
+  * **Control natiu `GbCanvas`:** `Bitmap` apuntant directament a un array `int[]` fixat en memòria (`GCHandleType.Pinned`) amb `ControlStyles.Opaque`. Zero `LockBits`, zero `Marshal.Copy`, zero esborrat de fons.
+  * **Controls de vídeo en calent:** `F5` *LCD Ghosting* (fusió 50/50 *bitwise* amb el fotograma anterior), `F6` escalat enter exacte, `F7` VSync, `F8` filtre bilineal i mida inicial exacta a 4× sumant l'alçada real del menú i la barra d'estat.
+* **Què va fallar (Postmortem):**
+  * L'efecte tremolorós va desaparèixer per complet i el moviment va passar a ser totalment estable.
+  * **Error introduït:** en reescriure la taula `$palettes` amb `[uint32]0xFFE0F8D0`, PowerShell avaluava el literal hexadecimal de 32 bits (bit de signe a 1) com a `Int32` negatiu (`-2033456`) i llençava `InvalidCastIConvertible` en convertir-lo a `UInt32`. Continuava sense àudio.
 
 ---
 
@@ -40,7 +75,17 @@ flowchart LR
   * **L'àudio no sonava en absolut** per dues causes combinades:
     1. `WaveOutPlayer` feia servir `CALLBACK_EVENT` passant un `SafeWaitHandle` de .NET a Win32 i modificava manualment el bit `WHDR_DONE` dins la memòria de `WAVEHDR`. Diversos controladors d'àudio de Windows rebutgen aquesta manipulació silenciosament.
     2. **Manca d'observabilitat:** els codis de retorn de `waveOutOpen`, `waveOutPrepareHeader` i `waveOutWrite` no s'exposaven enlloc, de manera que la UI mostrava `Vol 70%` tot i no enviar cap buffer.
-  * Continuava arrossegant l'error de `[uint32]` a `$palettes`.  ---  ## v4 (`GbDmgV4`) — Àudio robust, diagnòstic i correcció de tipus  * **Què pretenia:** Resoldre el silenci de la `v3`, fer observable qualsevol error del subsistema d'àudio de Windows i netejar el error de les paletes. * **Millores respecte a v3:** * **`WaveOutPlayer` amb `CALLBACK_NULL`:** elimina els *handles* d'esdeveniment entre .NET i Win32, deixa que `winmm.dll` gestioni `dwFlags` i afegeix *fallback* automàtic de `WAVE_MAPPER` al dispositiu `0`. * **Telemetria i prova aïllada:** nou menú **Provar so (to 440 Hz)** (verifica la sortida Win32 sense carregar ROM), finestra **Diagnòstic d'àudio** (dispositius, `OpenError`, `PrepareError`, `WriteError`, buffers enviats/en cua, pic PCM i registres `NR50`/`NR51`/`NR52`) i indicador `[SO]` o codi d'error a la barra d'estat. * **Correcció de `$palettes`:** s'envien enters positius RGB de 24 bits (`0xE0F8D0`) des de PowerShell i C# aplica el canal alfa `0xFF000000`, compatible amb Windows PowerShell 5.1 i PowerShell 7+.
+  * Continuava arrossegant l'error de `[uint32]` a la taula de paletes.
+
+---
+
+## v4 (`GbDmgV4`) — Àudio robust, diagnòstic i correcció de tipus
+
+* **Què pretenia:** Resoldre el silenci de la `v3`, fer observable qualsevol error del subsistema d'àudio de Windows i netejar l'error de les paletes.
+* **Millores respecte a v3:**
+  * **`WaveOutPlayer` amb `CALLBACK_NULL`:** elimina els *handles* d'esdeveniment entre .NET i Win32, deixa que `winmm.dll` gestioni `dwFlags` i afegeix *fallback* automàtic de `WAVE_MAPPER` al dispositiu `0`.
+  * **Telemetria i prova aïllada:** nou menú **Provar so (to 440 Hz)** (verifica la sortida Win32 sense carregar ROM), finestra **Diagnòstic d'àudio** (dispositius, `OpenError`, `PrepareError`, `WriteError`, buffers enviats/en cua, pic PCM i registres `NR50`/`NR51`/`NR52`) i indicador `[SO]` o codi d'error a la barra d'estat.
+  * **Correcció de paletes:** s'envien enters positius RGB de 24 bits (`0xE0F8D0`) des de PowerShell i C# aplica el canal alfa `0xFF000000`, compatible amb Windows PowerShell 5.1 i PowerShell 7+.
 * **Què va fallar / mancances detectades (Postmortem):**
   * Vídeo, àudio i paletes queden estables i sense errors de consola.
   * En ús real faltaven funcions clau: només admetia teclat, no tenia *Save States*, no suportava cartutxos **MBC2** i els `.sav` només es desaven en tancar ordenadament la finestra (risc de pèrdua si el procés es tancava de cop).
