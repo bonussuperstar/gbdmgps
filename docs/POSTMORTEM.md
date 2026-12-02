@@ -105,18 +105,8 @@ flowchart LR
 
 ---
 
-## Postmortem addicional: visor web (`docs/index.html`)
-
-En construir el visor de documentació per a GitHub Pages va aparèixer un patró d'error idèntic al de `Add-Type`:
-
-* **Símptoma:** la pàgina mostrava `No s'ha pogut carregar ./GUIA_TECNICA.md` malgrat que el fitxer existia.
-* **Causa real:** la URL del CDN d'Highlight.js apuntava al mòdul Node/CommonJS (`lib/common.min.js`) en lloc del *bundle* de navegador (`build/highlight.min.js`), deixant `hljs` a `undefined`. Com que `fetch()` i el renderitzat compartien el mateix `try/catch`, l'excepció `highlightElement` mostrava el missatge de fitxer no trobat.
-* **Correcció:** canvi als *bundles* de navegador (`cdn-release/build/...`), comprovacions defensives (`if (window.hljs)` / `if (window.mermaid)`) i botó **GitHub** a la barra superior amb autodetecció d'URL a `*.github.io`.
-
----
-
 ## Lliçons tècniques clau
 
 1. **Desacobla sempre els fils en temps real de WinForms:** el salt més gran del projecte (de `v1` a `v2`) va ser moure el bucle a un fil C# dedicat amb memòria *pinned* i VSync per `DwmFlush`.
-2. **No emmascaris mai errors de frontera:** tant a `Add-Type` (`v5`), com a P/Invoke de `winmm.dll` (`v3`), com a llibreries de CDN (`index.html`), un error silenciós a la inicialització acaba produint símptomes confusos molt més avall.
+2. **No emmascaris mai errors de frontera:** tant a `Add-Type` (`v5`), com a P/Invoke de `winmm.dll` (`v3`), un error silenciós a la inicialització acaba produint símptomes confusos molt més avall.
 3. **Observabilitat abans que endevinar:** afegir el to de prova de 440 Hz i la finestra de diagnòstic d'àudio a la `v4` va reduir la depuració de minuts d'assaig i error a un sol clic.
