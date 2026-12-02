@@ -511,6 +511,14 @@
 
       rawLink.href = docPath;
 
+      // Navegació GUIA - POSTMORTEM
+      const isPostmortem = docPath.toLowerCase().includes("postmortem");
+      const activeNav = document.getElementById(isPostmortem ? "navPostmortem" : "navGuia");
+      if (activeNav) {
+        activeNav.style.borderColor = "var(--accent)";
+        activeNav.style.background = "var(--accent-soft)";
+      }
+
       // Auto-detecta la URL del repositori quan corre a GitHub Pages (*.github.io)
       if (repoLink && window.location.hostname.endsWith(".github.io")) {
         const owner = window.location.hostname.replace(".github.io", "");
