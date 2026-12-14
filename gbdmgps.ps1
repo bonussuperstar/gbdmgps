@@ -2548,6 +2548,8 @@ $script:runner = New-Object GbDmgV8Dev.EmulatorRunner($script:emu, $script:canva
 $script:currentRomPath = ""
 $script:stateSlot = 1
 $script:paletteIndex = 0
+$script:recentRoms = @()
+$script:mRecent = $null
 $script:baseStatusText = "Arrossega una ROM .gb o ves a Arxiu -> Obrir ROM"
 $script:toastUntil = [DateTime]::MinValue
 $script:isShuttingDown = $false
@@ -2634,8 +2636,9 @@ function Save-UserConfig {
             VSync        = [bool]$script:runner.VSync
             SmoothFilter = [bool]$script:canvas.SmoothFilter
             SwapAB       = [bool]$script:gamepad.SwapAB
+            RecentRoms   = @($script:recentRoms)
         }
-        $json = $cfg | ConvertTo-Json -Depth 2
+        $json = $cfg | ConvertTo-Json -Depth 3
         [System.IO.File]::WriteAllText($script:configPath, $json, [System.Text.Encoding]::UTF8)
     }
     catch {}
@@ -2662,6 +2665,22 @@ function Load-UserConfig {
         if ($null -ne $cfg.VSync)        { $script:runner.VSync           = [bool]$cfg.VSync }
         if ($null -ne $cfg.SmoothFilter) { $script:canvas.SmoothFilter    = [bool]$cfg.SmoothFilter }
         if ($null -ne $cfg.SwapAB)       { $script:gamepad.SwapAB         = [bool]$cfg.SwapAB }
+
+        if ($null -ne $cfg.RecentRoms) {
+            $list = New-Object System.Collections.Generic.List[string]
+            foreach ($r in @($cfg.RecentRoms)) {
+                if ($list.Count -ge 4) { break }
+                $s = [string]$r
+                if (-not [string]::IsNullOrWhiteSpace($s)) {
+                    $dup = $false
+                    foreach ($ex in $list) {
+                        if ($ex.Equals($s, [System.StringComparison]::OrdinalIgnoreCase)) { $dup = $true; break }
+                    }
+                    if (-not $dup) { $list.Add($s) }
+                }
+            }
+            $script:recentRoms = @($list.ToArray())
+        }
     }
     catch {}
 }
@@ -2791,6 +2810,66 @@ function Toggle-PauseExecution {
     Update-CpuDebuggerView
 }
 
+function Update-RecentRomsMenu {
+    if ($null -eq $script:mRecent -or $script:mRecent.IsDisposed) { return }
+    $script:mRecent.DropDownItems.Clear()
+
+    if ($null -eq $script:recentRoms -or $script:recentRoms.Count -eq 0) {
+        $empty = New-Object System.Windows.Forms.ToolStripMenuItem("(Cap ROM recent)")
+        $empty.Enabled = $false
+        [void]$script:mRecent.DropDownItems.Add($empty)
+        return
+    }
+
+    for ($i = 0; $i -lt $script:recentRoms.Count; $i++) {
+        $rPath = $script:recentRoms[$i]
+        $fileName = ([System.IO.Path]::GetFileName($rPath)).Replace('&', '&&')
+        $mi = New-Object System.Windows.Forms.ToolStripMenuItem("&$($i + 1). $fileName")
+        $mi.Tag = $rPath
+        $mi.ToolTipText = $rPath
+        $mi.Add_Click({
+            param($s, $e)
+            $target = [string]$s.Tag
+            if (Test-Path -LiteralPath $target) {
+                Load-GbRom $target
+            }
+            else {
+                $script:recentRoms = @($script:recentRoms | Where-Object { -not $_.Equals($target, [System.StringComparison]::OrdinalIgnoreCase) })
+                Update-RecentRomsMenu
+                Save-UserConfig
+                Show-StatusToast "ROM no trobada (eliminada de recents)" 3
+            }
+        })
+        [void]$script:mRecent.DropDownItems.Add($mi)
+    }
+
+    [void]$script:mRecent.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+    $miClear = New-Object System.Windows.Forms.ToolStripMenuItem("Netejar historial")
+    $miClear.Add_Click({
+        $script:recentRoms = @()
+        Update-RecentRomsMenu
+        Save-UserConfig
+        Show-StatusToast "Historial de ROMs recents netejat" 2
+    })
+    [void]$script:mRecent.DropDownItems.Add($miClear)
+}
+
+function Add-RecentRom([string]$path) {
+    if ([string]::IsNullOrWhiteSpace($path)) { return }
+    $full = [System.IO.Path]::GetFullPath($path)
+    $list = New-Object System.Collections.Generic.List[string]
+    $list.Add($full)
+    foreach ($item in $script:recentRoms) {
+        if ($list.Count -ge 4) { break }
+        if (-not [string]::IsNullOrWhiteSpace($item) -and -not $item.Equals($full, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $list.Add($item)
+        }
+    }
+    $script:recentRoms = @($list.ToArray())
+    Update-RecentRomsMenu
+    Save-UserConfig
+}
+
 function Load-GbRom([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) { return }
     Save-BatteryRam $false
@@ -2798,6 +2877,7 @@ function Load-GbRom([string]$path) {
         $bytes = [System.IO.File]::ReadAllBytes($path)
         $script:emu.LoadRom($bytes)
         $script:currentRomPath = $path
+        Add-RecentRom $path
         $script:lastSerialBytes = -1
         $script:lastHandledBreakReason = ""
         $extraMsg = ""
@@ -3624,6 +3704,7 @@ $script:menuStrip = New-Object System.Windows.Forms.MenuStrip
 $mFile = New-Object System.Windows.Forms.ToolStripMenuItem("&Arxiu")
 $miOpen = New-Object System.Windows.Forms.ToolStripMenuItem("&Obrir ROM (.gb)...")
 $miOpen.ShortcutKeys = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::O
+$script:mRecent = New-Object System.Windows.Forms.ToolStripMenuItem("ROMs &recents")
 $miSaveState = New-Object System.Windows.Forms.ToolStripMenuItem("Desar Save State (F9)")
 $miLoadState = New-Object System.Windows.Forms.ToolStripMenuItem("Carregar Save State (F10)")
 $mSlot = New-Object System.Windows.Forms.ToolStripMenuItem("Ranura Save State (1-5)")
@@ -3639,10 +3720,11 @@ $miReset = New-Object System.Windows.Forms.ToolStripMenuItem("&Reiniciar (R)")
 $miPause = New-Object System.Windows.Forms.ToolStripMenuItem("&Pausa (P)")
 $miExit  = New-Object System.Windows.Forms.ToolStripMenuItem("&Sortir")
 $mFile.DropDownItems.AddRange(@(
-    $miOpen, (New-Object System.Windows.Forms.ToolStripSeparator),
+    $miOpen, $script:mRecent, (New-Object System.Windows.Forms.ToolStripSeparator),
     $miSaveState, $miLoadState, $mSlot, (New-Object System.Windows.Forms.ToolStripSeparator),
     $miReset, $miPause, (New-Object System.Windows.Forms.ToolStripSeparator), $miExit
 ))
+Update-RecentRomsMenu
 
 $mVideo = New-Object System.Windows.Forms.ToolStripMenuItem("&Video")
 $script:miBlend    = New-Object System.Windows.Forms.ToolStripMenuItem("LCD Ghosting / Anti-parpelleig (F5)");   $script:miBlend.Checked    = $script:runner.FrameBlend
