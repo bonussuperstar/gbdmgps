@@ -1,79 +1,87 @@
-# Guia Tècnica Pas a Pas: Com funciona l'emulador de Game Boy DMG en PowerShell
+# Guia Tècnica Pas a Pas: Com funciona l'emulador de Game Boy DMG en PowerShell (`v7-Dev`)
 
-Aquest manual desglossa l'arquitectura i el codi font de `GameBoyDMG.ps1` (`GbDmgV5`) perquè puguis entendre, depurar i ampliar cada peça d'un emulador real de consola de 8 bits sense dependències externes.
+![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207%2B-5391FE?logo=powershell&logoColor=white)
+![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows&logoColor=white)
+![Core](https://img.shields.io/badge/Core-C%23%20via%20Add--Type-68217A)
+![AI Generated](https://img.shields.io/badge/AI%20Generated-Gemini-8E75B2?logo=googlegemini&logoColor=white)
+
+Aquest manual desglossa l'arquitectura i el codi font de `GameBoyDMG_Dev.ps1` (`GbDmgV7Dev`) perquè puguis entendre, depurar i ampliar cada peça d'un emulador real de consola de 8 bits amb eines professionals de desenvolupament i zero dependències externes.
+
+> **Nota d'autoria:** El codi d'aquest projecte i aquesta guia tècnica han estat creats per **Gemini**.
 
 ---
 
 ## Índex
 
-1. [Arquitectura híbrida: per què PowerShell + C#](#1-arquitectura-híbrida-per-què-powershell--c)
+1. [Arquitectura híbrida: PowerShell + C#](#1-arquitectura-híbrida-powershell--c)
 2. [El cor del sistema: fils i sincronització (`EmulatorRunner`)](#2-el-cor-del-sistema-fils-i-sincronització-emulatorrunner)
-3. [El bus de memòria i els cartutxos (MBC i `.sav`)](#3-el-bus-de-memòria-i-els-cartutxos-mbc-i-sav)
+3. [El bus de memòria, els MBC i el port sèrie](#3-el-bus-de-memòria-els-mbc-i-el-port-sèrie)
 4. [La CPU Sharp SM83](#4-la-cpu-sharp-sm83)
 5. [Timers i entrada combinada (Teclat + XInput)](#5-timers-i-entrada-combinada-teclat--xinput)
 6. [La PPU i el vídeo sense tremolors (`GbCanvas`)](#6-la-ppu-i-el-vídeo-sense-tremolors-gbcanvas)
 7. [L'APU, `waveOut` i el Control Dinàmic de Freqüència](#7-lapu-waveout-i-el-control-dinàmic-de-freqüència)
-8. [Save States i integritat de dades](#8-save-states-i-integritat-de-dades)
-9. [La capa WinForms en PowerShell](#9-la-capa-winforms-en-powershell)
-10. [Idees per experimentar i ampliar el codi](#10-idees-per-experimentar-i-ampliar-el-codi)
+8. [Save States (`v1`/`v2`) i persistència JSON](#8-save-states-v1v2-i-persistència-json)
+9. [Eines per a desenvolupadors (Fase 1 i Fase 2)](#9-eines-per-a-desenvolupadors-fase-1-i-fase-2)
+10. [La capa WinForms en PowerShell i gestió d'àmbits](#10-la-capa-winforms-en-powershell-i-gestió-dàmbits)
+11. [Idees per a la Fase 3 i ampliacions futures](#11-idees-per-a-la-fase-3-i-ampliacions-futures)
 
 ---
 
-## 1. Arquitectura híbrida: per què PowerShell + C#
+## 1. Arquitectura híbrida: PowerShell + C#
 
-La CPU original de la Game Boy (Sharp SM83) funciona a **4,194304 MHz** (4.194.304 cicles per segon, o ~70.224 cicles per fotograma).
+La CPU original de la Game Boy (Sharp SM83) funciona a **4,194304 MHz** (~70.224 cicles per fotograma).
 
-* **Si ho féssim en PowerShell pur:** cada instrucció del script crea objectes .NET i passa per l'intèrpret. El rendiment real es queda en unes desenes de kHz —unes 100 vegades massa lent per a una Game Boy.
-* **La solució híbrida (`Add-Type`):** PowerShell corre sobre .NET. Quan executem `Add-Type -TypeDefinition $csharpCode`, el compilador compila en memòria el codi C# a codi màquina (JIT) en menys d'un segon. Així mantenim **un únic fitxer `.ps1` portable**, però el nucli d'emulació corre a velocitat nativa de .NET.
+* **En PowerShell pur:** cada instrucció del script crea objectes .NET i passa per l'intèrpret, quedant-se en desenes de kHz —unes 100 vegades massa lent.
+* **La solució híbrida (`Add-Type`):** en arrencar, PowerShell compila el bloc C# (`GbDmgV7Dev`) a codi màquina (JIT) en memòria en menys d'un segon. Així mantenim **un únic fitxer `.ps1` portable**, però el nucli d'emulació i tots els llenços gràfics corren a velocitat nativa de .NET.
 
 ### Repartiment de responsabilitats
 
 ```mermaid
 flowchart LR
     subgraph PS["Capa PowerShell (Fil UI / WinForms)"]
-        UI[Finestra, Menús i Barra d'estat]
-        IO[Drag & Drop, .gb, .sav i .st1-.st5]
-        KB[Events KeyDown / KeyUp]
-        UIT[uiTimer 500 ms: FPS i Auto-desat]
+        UI[Finestra principal, Menús i Barra d'estat]
+        CFG[Config JSON, .gb, .sav i .st1-.st5]
+        DEV[Finestres Dev: VRAM, Sèrie, Scope, CPU, Hex]
+        DEVT[devTimer 50 ms / uiTimer 500 ms]
     end
 
-    subgraph CS["Nucli C# compilat amb Add-Type (GbDmgV5)"]
+    subgraph CS["Nucli C# compilat amb Add-Type (GbDmgV7Dev)"]
         RUN[EmulatorRunner - Fil dedicat]
         PAD[XInputReader]
-        EMU[Emulator: CPU + Bus + Timers + PPU]
-        APU[Apu: 4 Canals + Filtre]
+        EMU[Emulator: CPU + Bus + PPU + Sèrie + Debug]
+        APU[Apu: 4 Canals + Ring Buffers Scope]
         WAV[WaveOutPlayer - winmm.dll]
-        CAN[GbCanvas - Bitmap Pinned]
+        CAN[GbCanvas + Vram/Tilemap/Scope Canvases]
     end
 
-    KB -->|SetKey| EMU
+    UI -->|SetKey / Pause| EMU
     PAD -->|Poll| RUN
     RUN -->|RunFrame| EMU
     EMU -->|Step| APU
     APU -->|PushSample| WAV
     RUN -->|BeginInvoke| CAN
-    CAN -->|CopyDisplayBuffer| EMU
-    UIT -->|ConsumeDirtySaveRam| EMU
-    IO -->|LoadRom / SaveState| EMU
+    DEVT -->|Snapshots 20 Hz| EMU
+    DEVT -->|Scope 20 Hz| APU
+    DEV -->|Step / BP / WP / Poke| EMU
+    CFG -->|LoadRom / SaveState / JSON| EMU
 ```
 
 ---
 
 ## 2. El cor del sistema: fils i sincronització (`EmulatorRunner`)
 
-Un dels errors més habituals en crear un emulador amb WinForms és fer servir un `System.Windows.Forms.Timer` per executar els fotogrames. A Windows, el temporitzador `WM_TIMER` té una resolució aproximada de **15,6 ms** i baixa prioritat: provoca pauses irregulars (*judder*) i bloqueja la interfície si el fotograma triga una mica més.
+Executar un emulador amb `System.Windows.Forms.Timer` provoca *judder* perquè `WM_TIMER` té granularitat de ~15,6 ms i comparteix fil amb la UI.
 
-### Com ho resol `EmulatorRunner`
+`EmulatorRunner` ho resol amb cinc mecanismes:
 
-1. **Fil dedicat (`ThreadPriority.AboveNormal`):** l'emulació viu en un fil en segon pla independent del fil de la finestra. La finestra respon instantàniament als menús i al redimensionament.
-2. **Rellotge d'alta resolució:** en iniciar l'script cridem `timeBeginPeriod(1)` de `winmm.dll` perquè `Thread.Sleep(1)` tingui granularitat d'1 ms en lloc de 15,6 ms, i mesurem el temps amb `System.Diagnostics.Stopwatch`.
-3. **VSync amb `DwmFlush()`:** en lloc d'esperar a cegues, el bucle espera al refresc del compositor d'escriptori de Windows (*Desktop Window Manager*). Com que controla `nextFrameMs += 1000.0 / 59.7275`, funciona igual de bé en monitors de **60 Hz, 120 Hz o 144 Hz** sense accelerar el joc.
-4. **Repintat sense col·lapse (`Interlocked.Exchange`):** per dibuixar sobre WinForms des d'un altre fil cal cridar `canvas.BeginInvoke(DoPaint)`. Si el fil de la UI estigués ocupat (per exemple, arrossegant la finestra), la variable atòmica `paintPending` evita que s'acumulin centenars de peticions de dibuix pendents:
+1. **Fil dedicat (`ThreadPriority.AboveNormal`):** desacobla l'emulació de la finestra WinForms.
+2. **Rellotge d'alta resolució:** `timeBeginPeriod(1)` (`winmm.dll`) + `System.Diagnostics.Stopwatch`.
+3. **VSync amb `DwmFlush()`:** sincronitza amb el compositor d'escriptori de Windows mantenint el pas de `1000.0 / 59.7275 ms`, estable en monitors de **60 Hz, 120 Hz o 144 Hz**.
+4. **Repintat sense col·lapse (`Interlocked.Exchange`):** evita acumular peticions `BeginInvoke` si el fil UI està ocupat arrossegant una finestra:
 
 ```csharp
 private void RequestRepaint()
 {
-    // Només encola un repintat si no n'hi ha cap pendent
     if (Interlocked.Exchange(ref paintPending, 1) == 0)
     {
         canvas.BeginInvoke((Action)DoPaint);
@@ -81,120 +89,85 @@ private void RequestRepaint()
 }
 ```
 
-5. **Seguretat entre fils (`lock`):** hi ha tres cadenats separats per evitar bloquejos innecessaris:
-   * `emuLock`: protegeix l'estat de la CPU/memòria quan PowerShell carrega una ROM o fa un Save State.
-   * `frameLock`: protegeix únicament la còpia del `frontBuffer` cap a la pantalla.
-   * `keyLock`: protegeix l'estat dels botons entre el fil UI (teclat) i el fil d'emulació (XInput i CPU).
+5. **Aturada immediata per depuració:** després de cada `RunFrame`, el bucle comprova `if (emu.BreakTriggered) { Paused = true; continue; }` i el `devTimer` porta automàticament al davant el Depurador de CPU.
+6. **Cadenats separats:** `emuLock` (estat CPU/memòria/PPU), `frameLock` (còpia de `frontBuffer`), `keyLock` (teclat + XInput) i `serialLock` (registre del port sèrie).
 
 ---
 
-## 3. El bus de memòria i els cartutxos (MBC i `.sav`)
+## 3. El bus de memòria, els MBC i el port sèrie
 
-La CPU Sharp SM83 només té un bus d'adreces de **16 bits**, cosa que vol dir que només pot veure **65.536 posicions (`0x0000` – `0xFFFF`)** alhora. Tot el maquinari (ROM, pantalla, àudio, comandament i RAM) es controla llegint i escrivint adreces d'aquest mapa.
+La Sharp SM83 adreça un espai lineal de **64 KB (`0x0000`–`0xFFFF`)**. Tota la interacció amb el maquinari passa per `ReadByte` i `WriteByte`.
 
-### Mapa de memòria (`ReadByte` / `WriteByte`)
+### Mapa de memòria
 
 | Rang | Mida | Component | Funció |
 | :--- | :--- | :--- | :--- |
 | `0x0000` – `0x3FFF` | 16 KB | **ROM Banc 0** | Codi fix del cartutx (vectors d'interrupció i capçalera `0x0100–0x014F`). |
-| `0x4000` – `0x7FFF` | 16 KB | **ROM Banc N** | Finestra intercanviable controlada pel xip MBC del cartutx. |
-| `0x8000` – `0x9FFF` | 8 KB | **VRAM** | Gràfics (*tiles* i mapes de fons) que llegeix la PPU. |
-| `0xA000` – `0xBFFF` | 8 KB | **ERAM** | RAM externa dins del cartutx (sovint alimentada per pila per desar partides). |
-| `0xC000` – `0xDFFF` | 8 KB | **WRAM** | Memòria RAM interna de treball de la consola. |
+| `0x4000` – `0x7FFF` | 16 KB | **ROM Banc N** | Finestra intercanviable controlada pel xip MBC. |
+| `0x8000` – `0x9FFF` | 8 KB | **VRAM** | Gràfics (*tiles* `0x8000–0x97FF` i *tilemaps* `0x9800`/`0x9C00`). |
+| `0xA000` – `0xBFFF` | 8 KB | **ERAM** | RAM externa del cartutx (sovint amb bateria per a `.sav`). |
+| `0xC000` – `0xDFFF` | 8 KB | **WRAM** | RAM interna de treball de la consola. |
 | `0xE000` – `0xFDFF` | ~7,5 KB | **Echo RAM** | Mirall exacte de la WRAM (`addr - 0xE000`). |
 | `0xFE00` – `0xFE9F` | 160 B | **OAM** | Taula d'atributs dels 40 *sprites* (4 bytes per sprite). |
-| `0xFF00` – `0xFF7F` | 128 B | **Registres I/O** | Joypad (`FF00`), Timers (`FF04–FF07`), APU (`FF10–FF3F`), PPU (`FF40–FF4B`). |
-| `0xFF80` – `0xFFFE` | 127 B | **HRAM** | RAM ràpida accessible durant transferències DMA. |
-| `0xFFFF` | 1 B | **IE** | *Interrupt Enable*: màscara que indica quines interrupcions estan permeses. |
+| `0xFF00` – `0xFF7F` | 128 B | **Registres I/O** | Joypad (`FF00`), Sèrie (`FF01–FF02`), Timers (`FF04–FF07`), APU (`FF10–FF3F`), PPU (`FF40–FF4B`). |
+| `0xFF80` – `0xFFFE` | 127 B | **HRAM** | RAM ràpida accessible durant DMA. |
+| `0xFFFF` | 1 B | **IE** | *Interrupt Enable*: màscara global d'interrupcions permeses. |
 
-### Com funcionen els MBC (*Memory Bank Controllers*)
+### Controladors de cartutx (MBC) i auto-desat `.sav`
 
-Com que molts jocs ocupen entre 64 KB i 2 MB però l'espai de ROM és de només 32 KB, els cartutxos incorporen un xip controlador (**MBC**). Quan el joc **escriu** en adreces de ROM (`0x0000–0x7FFF`), en realitat no modifica la ROM (és de només lectura), sinó que envia ordres a l'MBC (`WriteMbc`):
+Escriure a `0x0000`–`0x7FFF` envia ordres al controlador del cartutx (`WriteMbc`):
+* **MBC0 (`ROM ONLY`):** fins a 32 KB plans.
+* **MBC1:** canvi de banc ROM (`0x2000–0x3FFF`), RAM (`0x4000–0x5FFF`) i mode (`0x6000–0x7FFF`).
+* **MBC2:** 512 × 4 bits de RAM integrada; el bit 8 de l'adreça (`addr & 0x0100`) decideix entre habilitar RAM o canviar banc de ROM.
+* **MBC3:** fins a 128 bancs de ROM (2 MB) i 4 bancs de RAM.
+* **MBC5:** bancs de ROM de 9 bits (fins a 8 MB, admetent el banc 0 a la zona alta).
 
-* **MBC0 (`ROM ONLY`):** fins a 32 KB plans (*Tetris*, *Dr. Mario*).
-* **MBC1:** el més comú. Escriure a `0x2000–0x3FFF` canvia el banc de ROM (el banc 0 es tradueix automàticament a 1); escriure `0x0A` a `0x0000–0x1FFF` habilita la RAM externa.
-* **MBC2:** incorpora 512 × 4 bits de RAM interna pròpia. El bit 8 de l'adreça (`addr & 0x0100`) decideix si habilita la RAM o canvia el banc de ROM.
-* **MBC3:** adreça fins a 128 bancs de ROM (2 MB) i 4 bancs de RAM (*Pokémon Red/Blue*).
-* **MBC5:** suporta bancs de 9 bits (fins a 8 MB) i permet seleccionar el banc 0 a la zona alta.
+Quan un joc amb bateria escriu a ERAM, es marca `ramDirty = true` i `lastRamWriteTick`. El `uiTimer` crida `ConsumeDirtySaveRam(1500)` cada 500 ms: si fa ≥1,5 s que no hi ha noves escriptures, desa el fitxer `.sav` en calent a disc.
 
-### Auto-desat en calent dels fitxers `.sav`
+### Port Sèrie (`0xFF01` SB / `0xFF02` SC)
 
-Cada cop que un joc amb bateria escriu a `0xA000–0xBFFF`, el bus marca `ramDirty = true` i anota l'instant (`lastRamWriteTick = Environment.TickCount`). Cada 500 ms, el `uiTimer` de PowerShell crida `ConsumeDirtySaveRam(1500)`: si han passat 1,5 segons sense noves escriptures (senyal que el joc ha acabat d'escriure el bloc de partida), es bolca el fitxer `.sav` a disc automàticament. També es força un desat net en tancar la finestra o canviar de ROM.
+Quan un programa escriu `0x81` a `SC` (`0xFF02`: *Transfer Start* + rellotge intern), `WriteIO` captura el byte present a `SB` (`0xFF01`) dins de `serialLog` (protegit per `serialLock`) i inicia un compte enrere de **4.096 T-cycles**. En acabar, `UpdateSerial()` posa a 0 el bit 7 de `SC`, carrega `0xFF` a `SB` (línia sense segona consola) i dispara la interrupció Serial (`ifReg |= 0x08`).
 
 ---
 
 ## 4. La CPU Sharp SM83
 
-La SM83 és un híbrid entre l'Intel 8080 i el Zilog Z80.
-
-### Registres i *Flags*
-
-Té 8 registres de 8 bits que es poden combinar en parelles de 16 bits (`AF`, `BC`, `DE`, `HL`), més el punter de pila (`SP`) i el comptador de programa (`PC`).
-
-El registre **`F` (Flags)** guarda el resultat de les operacions aritmètiques als seus 4 bits superiors (els 4 inferiors són sempre `0`):
+La SM83 disposa de 8 registres de 8 bits combinables en parelles de 16 bits (`AF`, `BC`, `DE`, `HL`), més `SP` i `PC`. El registre `F` emmagatzema els 4 *flags* als bits superiors:
 
 | Bit | Nom | Significat |
 | :---: | :---: | :--- |
 | 7 (`0x80`) | **Z (Zero)** | El resultat ha estat 0. |
 | 6 (`0x40`) | **N (Subtract)** | L'última operació ha estat una resta (usat per `DAA`). |
-| 5 (`0x20`) | **H (Half-Carry)** | Hi ha hagut arrossegament del bit 3 al bit 4 (del nibble baix a l'alt). |
-| 4 (`0x10`) | **C (Carry)** | Hi ha hagut desbordament fora dels 8 o 16 bits. |
+| 5 (`0x20`) | **H (Half-Carry)** | Arrossegament del bit 3 al bit 4. |
+| 4 (`0x10`) | **C (Carry)** | Desbordament fora de 8 o 16 bits. |
 
-> **Per què `ResetInternal()` inicialitza `PC = 0x0100`, `A = 0x01`, `F = 0xB0`?**
-> En una consola real, la Boot ROM interna de 256 bytes mostra el logotip de Nintendo i deixa tots els registres en aquest estat exacte just abans de saltar a `0x0100`. Inicialitzar-los així ens permet arrencar qualsevol joc sense necessitar el fitxer proprietari de la Boot ROM.
+`ResetInternal()` deixa els registres en l'estat exacte posterior a la Boot ROM oficial (`PC = 0x0100`, `SP = 0xFFFE`, `A = 0x01`, `F = 0xB0`), evitant dependre del binari proprietari.
 
-### Cicle *Fetch → Decode → Execute* (`StepCpu`)
-
-Cada crida a `StepCpu()` fa quatre passos i retorna el nombre de **cicles de rellotge** (T-cycles) que ha consumit la instrucció:
-
-1. **Comprova `HALT`:** si la CPU estava aturada esperant una interrupció i hi ha algun bit actiu a `ie & ifReg & 0x1F`, es desperta.
-2. **Gestiona interrupcions:** si l'interruptor global `ime` està activat i hi ha una interrupció pendent, prioritza per ordre de bit, desa `PC` a la pila (`Push(PC)`), esborra el bit de `ifReg` i salta al vector corresponent:
-   * Bit 0 (`0x0040`): **VBlank** (final de dibuix del fotograma)
-   * Bit 1 (`0x0048`): **LCD STAT** (coincidència de línia `LY == LYC` o canvi de mode)
-   * Bit 2 (`0x0050`): **Timer** (desbordament de `TIMA`)
-   * Bit 3 (`0x0058`): **Serial**
-   * Bit 4 (`0x0060`): **Joypad** (botó premut)
-3. **Executa l'*opcode* (`ExecOpcode`):**
-   * Els blocs regulars `0x40–0x7F` (`LD r, r'`) i `0x80–0xBF` (operacions ALU: `ADD`, `SUB`, `AND`, `XOR`, `OR`, `CP`) es descodifiquen amb operacions de bits sobre l'*opcode*, estalviant més de 120 `case` repetitius.
-   * Si l'*opcode* és `0xCB`, llegeix un segon byte i crida `ExecCb()` per a rotacions, desplaçaments i operacions de bit (`BIT`, `RES`, `SET`).
-4. **Retard d'`EI`:** a la Game Boy real, la instrucció `EI` (`0xFB`) no activa les interrupcions fins *després* de la instrucció següent. Per això fem servir la bandera `eiPending`.
+Cada crida a `StepCpu()` desa `currentOpPc = PC` (per informar l'origen d'un *watchpoint*), comprova `HALT`, prioritza les 5 interrupcions (`0x0040` VBlank, `0x0048` STAT, `0x0050` Timer, `0x0058` Serial, `0x0060` Joypad), executa l'*opcode* (`ExecOpcode` o `ExecCb` si és `0xCB`) i aplica el retard d'1 instrucció de `EI` mitjançant `eiPending`.
 
 ---
 
 ## 5. Timers i entrada combinada (Teclat + XInput)
 
-### Timers (`UpdateTimers`)
+* **`DIV` (`0xFF04`):** byte alt d'un comptador de 16 bits (`divCounter`) que incrementa a cada cicle; escriure-hi el posa a zero.
+* **`TIMA` (`0xFF05`):** avança segons el divisor seleccionat a `TAC` (`1024`, `16`, `64` o `256` cicles); en desbordar, recarrega `TMA` (`0xFF06`) i dispara l'IRQ de Timer.
 
-* **`DIV` (`0xFF04`):** comptador intern de 16 bits (`divCounter`) que augmenta a cada cicle de CPU; el registre exposa el byte alt (incrementa a 16.384 Hz). Escriure qualsevol valor a `0xFF04` el posa a zero.
-* **`TIMA` (`0xFF05`):** temporitzador programable controlat per `TAC` (`0xFF07`), que selecciona la freqüència entre 4 divisors (`1024`, `16`, `64` o `256` cicles). Quan passa de `0xFF` a `0x00`, es recarrega amb `TMA` (`0xFF06`) i dispara la interrupció de Timer (bit 2 de `ifReg`).
-
-### Joypad actiu a nivell baix + XInput
-
-A la Game Boy, els botons funcionen en **lògica activa a nivell baix**: `1` vol dir **lliure** i `0` vol dir **premut**. El joc escriu a `0xFF00` per seleccionar si vol llegir la creueta (`bit 4 = 0`) o els botons d'acció (`bit 5 = 0`), i després llegeix els 4 bits baixos.
-
-Perquè **teclat i comandament convisquin sense anul·lar-se**, mantenim màscares separades (`kbDir`/`kbBtn` i `padDir`/`padBtn`) i les combinem amb una operació AND binària (`&`):
+Els botons funcionen en **lògica activa a nivell baix** (`0` = premut, `1` = lliure). Teclat i XInput escriuen màscares separades que es combinen amb una AND binària (`&`) perquè convisquin sense anul·lar-se:
 
 ```csharp
-// Com que 0 = premut, l'AND fa que si qualsevol dels dos prem un botó, el bit sigui 0
 byte combDir = (byte)(kbDir & padDir);
 byte combBtn = (byte)(kbBtn & padBtn);
-
-// Flanc descendent (abans era 1, ara és 0) -> dispara interrupció Joypad
 if (((lastCombinedDir & ~combDir) != 0) || ((lastCombinedBtn & ~combBtn) != 0))
-{
     pendingJoyIrq = true;
-}
 ```
 
-La classe `XInputReader` comprova al constructor quina DLL d'XInput hi ha disponible al sistema (`xinput1_4.dll` → `xinput1_3.dll` → `xinput9_1_0.dll`). Si no detecta cap comandament connectat, activa un temporitzador `rescanCountdown = 60` per escanejar els 4 slots només un cop per segon i no malgastar CPU.
+`XInputReader` detecta automàticament la DLL disponible (`xinput1_4.dll` → `1_3` → `9_1_0`) i, si no hi ha comandament connectat, limita el re-escaneig a 1 cop per segon (`rescanCountdown = 60`).
 
 ---
 
 ## 6. La PPU i el vídeo sense tremolors (`GbCanvas`)
 
-La PPU (*Picture Processing Unit*) dibuixa **144 línies visibles** de 160 píxels i després passa **10 línies invisibles de VBlank** (total: 154 línies × 456 cicles = **70.224 cicles per fotograma**).
-
-### Màquina d'estats d'una línia (456 cicles)
+La PPU dibuixa **144 línies visibles** + **10 línies de VBlank** (154 × 456 = **70.224 cicles/fotograma**).
 
 ```mermaid
 stateDiagram-v2
@@ -212,110 +185,98 @@ stateDiagram-v2
     Mode1 --> Mode2 : LY == 154 (LY = 0)
 ```
 
-### Com es pinta cada línia (`RenderScanline`)
+`RenderScanline()` compon les 3 capes (**Background**, **Window** amb `winLine`, i fins a 10 **Sprites** ordenats per X), respectant les banderes de depuració `LayerBg`, `LayerWin` i `LayerObj` perquè el desenvolupador pugui aïllar cada capa en directe sense alterar la lògica interna (com l'avanç de `winLine`).
 
-Les imatges no es guarden píxel a píxel, sinó en **rajoles (*tiles*) de 8×8 píxels** on cada fila ocupa **2 bytes** (2 bits per píxel = 4 tons de gris). El color d'un píxel s'obté combinant el bit corresponent del byte alt i el del byte baix, i passant l'índex `0..3` per la paleta (`BGP`, `OBP0` o `OBP1`).
-
-Cada línia es compon en 3 capes:
-1. **Background:** mapa de 32×32 *tiles* amb desplaçament cíclic (`SCX`, `SCY`).
-2. **Window:** capa fixa superposada a partir de (`WX - 7`, `WY`), habitual per a marcadors i quadres de text. Fa servir el comptador intern `winLine`, que només avança quan la finestra realment es dibuixa a la línia.
-3. **Sprites (OBJ):** selecciona fins a **10 sprites** de la taula OAM que creuin la línia `LY`, els ordena per coordenada X ascendent (prioritat DMG) i dibuixa els píxels no transparents (`colIdx != 0`), respectant el bit de prioritat darrere del fons (`behindBg`).
-
-### Els 4 trucs clau per eliminar tremolors i *tearing*
-
-1. **Doble *buffer* sincronitzat a VBlank (`RunFrame`):** la PPU pinta sempre a `backBuffer` i només copia a `frontBuffer` en completar `LY == 144`. Si un joc apaga l'LCD breument per carregar gràfics, `lcdOffFrames` espera 3 fotogrames abans de netejar la pantalla per evitar flaixos blancs.
-2. **Memòria *pinned* a `GbCanvas`:** fixem l'array `Pixels` en memòria amb `GCHandle.Alloc(Pixels, GCHandleType.Pinned)` i creem un `Bitmap` que hi apunta directament. Això elimina el cost de `Bitmap.LockBits()` i `Marshal.Copy()` en cada fotograma. A més, `ControlStyles.Opaque` impedeix que Windows esborri el fons abans de pintar.
-3. **Escalat enter exacte (`IntegerScale`):** garanteix que cada píxel de la Game Boy ocupi exactament `N × N` píxels reals del monitor, eliminant el shimmer/tremolor d'scroll.
-4. **LCD Ghosting sense sobrecàrrega (`CopyDisplayBuffer`):** molts jocs alternen sprites a 30 Hz. La fusió 50/50 amb el fotograma anterior es fa amb una sola operació a nivell de bits per píxel, sense descompondre els canals R, G i B:
-
-```csharp
-// Mitjana exacta (a + b) / 2 per als 3 canals RGB simultàniament sense overflow entre bytes
-int avg = (((a ^ b) & 0x00FEFEFE) >> 1) + (a & b & 0x00FFFFFF);
-```
+Per eliminar tremolors i *tearing*:
+1. **Doble *buffer* a VBlank:** pinta a `backBuffer` i només copia a `frontBuffer` en completar `LY == 144` (amb tolerància `lcdOffFrames >= 3` per evitar flaixos blancs).
+2. **Memòria *pinned* a `GbCanvas`:** `Bitmap` apuntant directament a `int[] Pixels` fixat amb `GCHandleType.Pinned` + `ControlStyles.Opaque`.
+3. **Escalat enter exacte (`IntegerScale`)** i ***LCD Ghosting* *bitwise*** (fusió 50/50 dels 3 canals RGB en una instrucció).
 
 ---
 
 ## 7. L'APU, `waveOut` i el Control Dinàmic de Freqüència
 
-### Els 4 canals i el *Frame Sequencer* (`Apu`)
-
-L'APU genera so matemàticament cicle a cicle i el coordina amb un **Frame Sequencer a 512 Hz** (cada 8.192 cicles):
+L'APU genera so cicle a cicle coordinat amb un **Frame Sequencer a 512 Hz** (cada 8.192 cicles):
 
 | Canal | Tipus d'ona | Característiques clau |
 | :--- | :--- | :--- |
-| **CH1** | Quadrada + *Sweep* | 4 cicles de treball (`DutyTable`), envoltant de volum i escombrat de freqüència (`NR10`). |
-| **CH2** | Quadrada | Igual que CH1 però sense escombrat de freqüència. |
-| **CH3** | *Wave RAM* | Llegeix cíclicament 32 mostres de 4 bits emmagatzemades a `0xFF30–0xFF3F`. |
-| **CH4** | Soroll (*Noise*) | Registre de desplaçament amb realimentació lineal (**LFSR**) de 15 o 7 bits per percussió. |
+| **CH1** | Quadrada + *Sweep* | 4 cicles de treball (`DutyTable`), envoltant i escombrat de freqüència (`NR10`). |
+| **CH2** | Quadrada | Igual que CH1 sense *sweep*. |
+| **CH3** | *Wave RAM* | 32 mostres de 4 bits emmagatzemades a `0xFF30–0xFF3F`. |
+| **CH4** | Soroll (*Noise*) | Registre **LFSR** de 15 o 7 bits. |
 
-### De 4,19 MHz a 44.100 Hz sense clics ni *aliasing*
-
-* **Mostreig *Boxcar*:** cada mostra de sortida equival a ~95,11 cicles de CPU (`4194304 / 44100`). En lloc de prendre una única lectura instantània (que genera soroll metàl·lic), acumulem totes les lectures dins d'aquesta finestra (`mixSumL`, `mixSumR`) i n'extraiem la mitjana.
-* **Filtre passa-alts d'1 pol:** els DAC de la Game Boy deixen un offset de corrent continu (*DC offset*) quan un canal s'encén o s'apaga, produint clics secs. Aquest filtre el suavitza en 2 línies:
-
-```csharp
-float outL = inL - hpfCapL;
-hpfCapL = inL - outL * 0.996f;
-```
-
-### Sortida nativa `waveOut` (`WaveOutPlayer`)
-
-Per no dependre de cap llibreria externa (com NAudio o SDL2), fem P/Invoke directe sobre `winmm.dll`.
-* Reservem **6 buffers circulars** de 512 mostres estèreo (~11,6 ms cadascun) amb memòria fixada (`GCHandleType.Pinned`) i capçaleres `WAVEHDR` preparades un sol cop a l'inici.
-* Fem servir **`CALLBACK_NULL`** i inspeccionem el bit `WHDR_DONE` (`0x01`) del camp `dwFlags` per reciclar els buffers acabats. Això evita problemes de compatibilitat amb handles d'esdeveniments a diversos controladors d'àudio de Windows 11.
-
-### Control Dinàmic de Freqüència (DRC)
-
-La Game Boy corre a **59,7275 Hz**, però un monitor típic va a **60,00 Hz**. Si ens limitem a seguir el VSync del monitor, generarem un ~0,45% massa de mostres d'àudio cada segon fins omplir els buffers i causar talls.
-
-El bucle de `EmulatorRunner` mesura quants buffers hi ha en cua (`q = audio.GetQueuedCount()`) i ajusta suaument els cicles per mostra en un **±1,5%** al voltant de l'objectiu de 2,5 buffers:
-
-```csharp
-int q = audio.GetQueuedCount();
-double skew = 1.0 + Math.Max(-0.015, Math.Min(0.015, (q - 2.5) * 0.0045));
-emu.Audio.SetRateSkew(skew);
-```
-
-Aquesta microvariació és imperceptible per a l'oïda humana i manté el vídeo clavats al VSync i l'àudio continu sense espetecs.
+* ***Boxcar downsampling*:** acumula totes les lectures dins cada finestra de ~95,11 cicles (`4194304 / 44100`) i n'extrau la mitjana per evitar *aliasing* metàl·lic.
+* **Filtre passa-alts d'1 pol:** elimina el *DC offset* i els clics secs en activar/desactivar DACs.
+* **`WaveOutPlayer` (`CALLBACK_NULL`):** 6 buffers circulars *pinned* de 512 mostres estèreo sobre `winmm.dll`, inspeccionant el bit `WHDR_DONE` (`0x01`) sense dependre de *handles* d'esdeveniments.
+* **Control Dinàmic de Freqüència (DRC):** varia els cicles per mostra en un ±1,5% segons els buffers en cua (`GetQueuedCount()`) per conciliar els 59,7275 Hz de la consola amb monitors de 60 Hz.
 
 ---
 
-## 8. Save States i integritat de dades
+## 8. Save States (`v1`/`v2`) i persistència JSON
 
-A diferència d'un `.sav` (que només desa la memòria externa del cartutx quan el joc ho decideix), un **Save State** (`.st1` – `.st5`) congela l'estat complet del maquinari en un instant qualsevol mitjançant `BinaryWriter` i `BinaryReader`.
-
-### Estructura binària d'un fitxer `.st*`
+### Format binari dels Save States (`.st1`–`.st5`)
 
 | Camp | Mida | Contingut |
 | :--- | :--- | :--- |
-| **Magic** | 4 bytes | Cadena ASCII `"GBST"` per identificar el format. |
-| **Versió** | `int32` | Versió d'esquema (`1`) per rebutjar fitxers incompatibles en el futur. |
-| **ROM Hash** | `uint32` | Hash **FNV-1a** de la ROM carregada; impedeix carregar l'estat d'un altre joc. |
-| **CPU** | 15 bytes | `A, F, B, C, D, E, H, L`, `SP`, `PC`, `ime`, `eiPending`, `halted`. |
-| **Memòria** | Variable | `VRAM` (8 KB), mida + `ERAM`, `WRAM` (8 KB), `OAM`, `HRAM`, `IO`, `IE`, `IF`. |
-| **MBC i Timers** | ~37 bytes | Bancs actius, mode MBC, `divCounter`, `timaCounter`, `TIMA`, `TMA`, `TAC`, `joySelect`. |
-| **PPU + Imatge** | ~92 KB | Registres LCD + còpia directa del `frontBuffer` (160×144 `int32`) per refresc instantani. |
-| **APU** | ~240 bytes | Tots els registres, *Wave RAM*, comptadors de fase, LFSR i envoltants dels 4 canals. |
+| **Magic + Versió** | 8 bytes | `"GBST"` + `int32` (`2`; el carregador accepta `1` i `2`). |
+| **ROM Hash** | `uint32` | Hash **FNV-1a** de la ROM; impedeix carregar l'estat d'un altre joc. |
+| **CPU + Memòria** | Variable | Registres, `VRAM`, `ERAM`, `WRAM`, `OAM`, `HRAM`, `IO`, `IE`, `IF`. |
+| **MBC + Timers + PPU** | ~92 KB | Bancs, comptadors, registres LCD i `frontBuffer` complet (160×144 `int32`). |
+| **APU + Port Sèrie (`v2`)** | ~247 B | Estat complet dels 4 canals + registres i temporitzador del port sèrie. |
+
+### Configuració d'usuari (`GameBoyDMG_config.json`)
+
+Desada automàticament a `$PSScriptRoot` (o `AppDomain.BaseDirectory` si està compilat amb `ps2exe`) cada cop que es modifica una preferència o en tancar l'aplicació:
+
+```json
+{
+  "PaletteIndex": 0,
+  "Volume": 0.75,
+  "Muted": false,
+  "FrameBlend": true,
+  "IntegerScale": true,
+  "VSync": true,
+  "SmoothFilter": false,
+  "SwapAB": false
+}
+```
 
 ---
 
-## 9. La capa WinForms en PowerShell
+## 9. Eines per a desenvolupadors (Fase 1 i Fase 2)
 
-Un cop compilat el bloc C#, la resta del fitxer `.ps1` és una capa de coordinació lleugera i fàcil de mantenir:
+Totes les eines s'han dissenyat seguint dues regles: **zero impacte de rendiment quan estan tancades** i **refresc desacoblat a 20 Hz** (`devTimer.Interval = 50`) per no interferir amb el fil d'emulació.
 
-* **High-DPI:** crida `[GbDmgV5.NativeMethods]::SetProcessDPIAware()` abans de crear cap control perquè Windows no reescali borrosament la finestra ni els textos.
-* **Mida inicial exacta (`Add_Shown`):** calcula la mida client sumant l'alçada real del menú i la barra d'estat amb el DPI actual (`576 + $menuStrip.Height +$statusStrip.Height`) perquè la pantalla arrenqui exactament a **4× (640×576)**.
-* **Paletes en RGB de 24 bits (`0xE0F8D0`):** a PowerShell, un literal de 32 bits que comença per `0xFF...` s'avalua com un `Int32` negatiu i falla en fer un *cast* a `[uint32]`. Passant valors positius de 24 bits i aplicant el canal alfa `0xFF000000` dins de C#, evitem qualsevol error tant a PowerShell 5.1 com a PowerShell 7+.
-* **Interceptar `F10`:** a Windows, `F10` activa per defecte la barra de menús. Marcar `$e.Handled =$true` i `$e.SuppressKeyPress =$true` a `Add_KeyDown` permet utilitzar `F10` netament per carregar Save States.
-* **Tancament net (`Add_FormClosing` / `Add_FormClosed`):** atura primer el `uiTimer`, després el fil `EmulatorRunner`, desa la bateria `.sav`, allibera la memòria *pinned* d'àudio (`waveOutClose`) i vídeo (`GCHandle.Free`) i restaura el rellotge del sistema amb `timeEndPeriod(1)`.
+### Fase 1: Visibilitat (PPU, Sèrie i APU)
+
+* **Visor VRAM i Tilemaps (`VramTilesCanvas` i `TilemapCanvas`):** ambdós hereten de `Panel` amb `Bitmap` sobre memòria *pinned*, igual que `GbCanvas`.
+  * `RenderVramTiles` bolca els 384 *tiles* (`128×192`, dibuixats a 2×) amb separadors grocs dels 3 blocs (`0x8000`, `0x8800`, `0x9000`).
+  * `RenderTilemap` pinta els 32×32 *tiles* (`256×256`, dibuixats a 2×) i `DrawWrappedViewport()` parteix les línies del rectangle vermell quan `SCX + 160 > 256` o `SCY + 144 > 256`.
+* **Consola del Port Sèrie:** consulta `GetSerialTotalBytes()` i només reconstrueix el text de la caixa quan arriba algun byte nou o es commuta ASCII/HEX.
+* **Oscil·loscopi APU (`ApuScopeCanvas`):** quan `ScopeCaptureEnabled` és `true` (només mentre la finestra és visible), `Apu.Step` grava cada mostra de sortida dels 4 canals en 4 *ring buffers* de 256 mostres sense bloquejos (`scopeWritePos`). En pintar, cerca el primer creuament ascendent per zero (`data[i] <= 0 && data[i+1] > 0`) per estabilitzar visualment l'ona.
+
+### Fase 2: Depuració interactiva (CPU i Memòria)
+
+* **Breakpoints i Watchpoints O(1):** en lloc de recórrer llistes a cada instrucció, fem servir dos arrays directes `bool[65536]` (`execBreakpoints` i `writeWatchpoints`) protegits per dos booleans volàtils (`hasBreakpoints`, `hasWatchpoints`).
+  * Si no n'hi ha cap d'actiu, l'únic cost per instrucció és avaluar un booleà en memòria cau.
+  * `PokeByte` activa `inPoke = true` dins d'un bloc `try/finally` perquè editar un byte des de l'Editor Hexadecimal no dispari un fals *watchpoint*.
+* **Step Over sense execució bloquejant (`PrepareStepOver`):** si l'*opcode* a `PC` és una crida (`CALL` o `RST`), col·loca un `tempBreakpoint` a l'adreça immediatament posterior (`PC + len`) i reprèn l'emulació normal fins a tornar de la subrutina. Si és qualsevol altra instrucció, executa directament 1 pas.
+* **Desassemblador i `PeekByteInternal`:** les lectures del depurador i de l'Editor Hexadecimal passen per `PeekByteInternal()` en lloc de `ReadByte()` perquè **mai no modifiquen efectes secundaris del maquinari** (com netejar banderes d'entrada).
 
 ---
 
-## 10. Idees per experimentar i ampliar el codi
+## 10. La capa WinForms en PowerShell i gestió d'àmbits
 
-Si vols posar a prova el que has après tocant el codi directament, aquí tens 4 reptes ordenats de menor a major dificultat:
+* **High-DPI:** crida `[GbDmgV7Dev.NativeMethods]::SetProcessDPIAware()` abans de crear controls.
+* **Paletes en RGB de 24 bits (`0xE0F8D0`):** evita que PowerShell interpreti literals `0xFF...` com a `Int32` negatius en fer *cast* a `[uint32]`.
+* **Àmbit `$script:` obligatori en *callbacks*:** a PowerShell, els *scriptblocks* registrats com a esdeveniments WinForms (`Add_Click`, `Add_MouseMove`, `Add_KeyDown`) s'executen fora del marc local de la funció que els va crear. Per això totes les finestres Dev guarden els seus controls a variables `$script:*` i utilitzen el paràmetre `$s` (*sender*) dins dels esdeveniments.
+* **Finestres no modals persistents:** els diàlegs Dev cancel·len `FormClosing` amb `$e.Cancel = $true; $s.Hide()` mentre `$script:isShuttingDown` és fals, preservant la posició i l'historial fins que es tanca la finestra principal.
 
-1. **Afegir un visor de VRAM / Tiles:** crear una finestra WinForms secundària que llegeixi `vram` (`0x8000–0x97FF`) i dibuixi els 384 *tiles* en un `Bitmap` de 128×192 píxels en temps real.
-2. **Suport de paletes personalitzades per fitxer JSON:** guardar configuracions de color, volum i darrera carpeta de ROMs en un `config.json` al costat del script.
-3. **Passar els tests de precisió de Blargg:** provar la ROM gratuïta `cpu_instrs.gb` de Blargg (llegint la sortida pel port sèrie `0xFF01`/`0xFF02`) per verificar cada instrucció de la CPU.
-4. **Mode Game Boy Color (CGB):** duplicar `VRAM` (2 bancs) i `WRAM` (8 bancs), afegir les paletes RGB de 15 bits (`BCPS`/`BCPD`, `OCPS`/`OCPD`) i el mode de doble velocitat de CPU (`KEY1` a `0xFF4D`).
+---
+
+## 11. Idees per a la Fase 3 i ampliacions futures
+
+1. **Carregador de fitxers `.sym` (RGBDS / GBDK):** resoldre noms simbòlics de funcions i variables directament al desassemblador i als *breakpoints*.
+2. **Inspector d'OAM (40 Sprites):** taula visual amb coordenades X/Y, índex de *tile*, paleta, *flips* i miniatura de cada sprite.
+3. **Cercador de RAM (Cheat Engine) i *Trace Logger*:** filtrar adreces de `WRAM` per canvis entre fotogrames i bolcar traces d'execució a disc.
+4. **Mode Game Boy Color (CGB):** 2 bancs de VRAM, 8 bancs de WRAM, paletes RGB de 15 bits i mode de doble velocitat (`KEY1`).
