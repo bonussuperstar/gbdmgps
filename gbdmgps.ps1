@@ -564,7 +564,6 @@ namespace GbDmgV6Dev
         private int mixCount;
         private float hpfCapL, hpfCapR;
 
-        // Ring buffers d'oscil·loscopi (actualitzats a 44.1 kHz sense lock)
         private readonly float[] scopeCh1 = new float[ScopeSamples];
         private readonly float[] scopeCh2 = new float[ScopeSamples];
         private readonly float[] scopeCh3 = new float[ScopeSamples];
@@ -1040,7 +1039,6 @@ namespace GbDmgV6Dev
 
                     if (ScopeCaptureEnabled)
                     {
-                        // Centrat a 0 (-1..+1) nomes quan el canal esta actiu per visualitzacio neta
                         ch1Sum += (ch1Enabled && ch1Dac && EnableCh1) ? ((DutyTable[ch1Duty, ch1DutyPos] != 0 ? 1f : -1f) * (ch1Vol / 15.0f)) : 0f;
                         ch2Sum += (ch2Enabled && ch2Dac && EnableCh2) ? ((DutyTable[ch2Duty, ch2DutyPos] != 0 ? 1f : -1f) * (ch2Vol / 15.0f)) : 0f;
                         ch3Sum += (ch3Enabled && ch3Dac && EnableCh3 && ch3VolCode != 0) ? c3 : 0f;
@@ -1235,12 +1233,11 @@ namespace GbDmgV6Dev
             }
         }
 
-        // Dibuixa els 384 tiles de VRAM (0x8000..0x97FF) en 128x192 (16x24 tiles)
         public void RenderVramTiles(int[] dst128x192, bool applyBgp)
         {
             lock (emuLock)
             {
-                byte pMap = applyBgp ? bgp : (byte)0xE4; // 0xE4 = identitat 0,1,2,3
+                byte pMap = applyBgp ? bgp : (byte)0xE4;
                 for (int t = 0; t < 384; t++)
                 {
                     int tx = (t & 15) * 8;
@@ -1263,8 +1260,6 @@ namespace GbDmgV6Dev
             }
         }
 
-        // mapMode: 0=Auto (BG LCDC bit 3), 1=0x9800, 2=0x9C00
-        // addrMode: 0=Auto (LCDC bit 4), 1=0x8000 unsigned, 2=0x8800 signed
         public void RenderTilemap(int[] dst256x256, int mapMode, int addrMode, out byte oScx, out byte oScy, out ushort oMapBase)
         {
             lock (emuLock)
@@ -1516,7 +1511,6 @@ namespace GbDmgV6Dev
 
                     Audio.SaveState(w);
 
-                    // Versio 2: estat del port serie
                     w.Write(serialSb); w.Write(serialSc); w.Write(serialTransferring); w.Write(serialCycles);
 
                     w.Flush();
@@ -1966,7 +1960,7 @@ namespace GbDmgV6Dev
                 serialTransferring = false;
                 serialSc &= 0x7F;
                 serialSb = 0xFF;
-                ifReg |= 0x08; // Serial IRQ
+                ifReg |= 0x08;
             }
         }
 
@@ -2450,7 +2444,6 @@ namespace GbDmgV6Dev
                 {
                     for (int x = 16; x < 256; x += 16) g.DrawLine(pGrid, x, 0, x, 384);
                     for (int y = 16; y < 384; y += 16) g.DrawLine(pGrid, 0, y, 256, y);
-                    // Separadors de blocs 0x8000 / 0x8800 / 0x9000
                     g.DrawLine(pBlock, 0, 128, 256, 128);
                     g.DrawLine(pBlock, 0, 256, 256, 256);
                 }
@@ -2539,11 +2532,8 @@ namespace GbDmgV6Dev
         {
             int x1 = (x0 + w) & 255;
             int y1 = (y0 + h) & 255;
-
-            // Linies horitzontals (dalt i baix)
             DrawWrappedHLine(g, pen, x0, x1, y0);
             DrawWrappedHLine(g, pen, x0, x1, y1);
-            // Linies verticals (esquerra i dreta)
             DrawWrappedVLine(g, pen, x0, y0, y1);
             DrawWrappedVLine(g, pen, x1, y0, y1);
         }
@@ -2655,7 +2645,6 @@ namespace GbDmgV6Dev
                 string.Format("Mode {0}-bit | Vol {1}/15", info.Ch4Width7 ? 7 : 15, info.Ch4Vol),
                 info.Ch4On, false);
 
-            // Wave RAM bar chart (32 mostres de 4 bits)
             Rectangle waveRect = new Rectangle(pad, pad * 2 + gridH, w - pad * 2, waveH);
             DrawWaveRamBox(g, waveRect);
         }
@@ -2933,13 +2922,14 @@ try { [GbDmgV6Dev.NativeMethods]::SetProcessDPIAware() | Out-Null } catch {}
 [GbDmgV6Dev.NativeMethods]::timeBeginPeriod(1) | Out-Null
 
 # --- Paletes de color (RGB 24-bit positius) ---
-$palettes = @(
+$script:palettes = @(
     @{ Name = "DMG Verd Classic"; Colors = @(0xE0F8D0, 0x88C070, 0x346856, 0x081820) },
     @{ Name = "Game Boy Pocket";  Colors = @(0xE0E0E0, 0xA8A8A8, 0x545454, 0x101010) },
     @{ Name = "LCD BGB";          Colors = @(0x9BBC0F, 0x8BAC0F, 0x306230, 0x0F380F) },
     @{ Name = "Blanc i Negre";    Colors = @(0xFFFFFF, 0xAAAAAA, 0x555555, 0x000000) }
 )
 
+$script:initialRomPath = $RomPath
 $script:audio = New-Object GbDmgV6Dev.WaveOutPlayer
 $script:gamepad = New-Object GbDmgV6Dev.XInputReader
 $script:emu = New-Object GbDmgV6Dev.Emulator($script:audio)
@@ -2980,12 +2970,12 @@ $script:chkScopeCh3 = $null
 $script:chkScopeCh4 = $null
 
 function Show-StatusToast([string]$text, [int]$seconds = 2) {
-    $statusLabel.Text = $text
+    $script:statusLabel.Text = $text
     $script:toastUntil = [DateTime]::Now.AddSeconds($seconds)
 }
 
 function Set-GbPalette([int]$index) {
-    $p = $palettes[$index].Colors
+    $p = $script:palettes[$index].Colors
     $script:emu.SetPalette([int]$p[0], [int]$p[1], [int]$p[2], [int]$p[3])
     $script:runner.ForceRepaint()
 }
@@ -3041,8 +3031,8 @@ function Load-CurrentState {
 
 function Select-StateSlot([int]$slot) {
     $script:stateSlot = $slot
-    for ($i = 0; $i -lt $slotItems.Count; $i++) {
-        $slotItems[$i].Checked = (($i + 1) -eq $slot)
+    for ($i = 0; $i -lt $script:slotItems.Count; $i++) {
+        $script:slotItems[$i].Checked = (($i + 1) -eq $slot)
     }
     $path = Get-StatePath $slot
     $exists = if ($path -and (Test-Path -LiteralPath $path)) { "ocupat" } else { "buit" }
@@ -3064,10 +3054,10 @@ function Load-GbRom([string]$path) {
             $savMsg = " (.sav carregat)"
         }
         $script:runner.Paused = $false
-        $form.Text = "Game Boy DMG [Dev] - $($script:emu.RomTitle)"
+        $script:form.Text = "Game Boy DMG [Dev] - $($script:emu.RomTitle)"
         $script:baseStatusText = "$($script:emu.RomTitle) [$($script:emu.MbcName)]"
         if ($savMsg) { Show-StatusToast "$($script:baseStatusText)$savMsg" 3 }
-        else { $statusLabel.Text = $script:baseStatusText }
+        else { $script:statusLabel.Text = $script:baseStatusText }
     }
     catch {
         [System.Windows.Forms.MessageBox]::Show("Error carregant la ROM:`n$($_.Exception.Message)", "Error", "OK", "Error") | Out-Null
@@ -3076,19 +3066,19 @@ function Load-GbRom([string]$path) {
 
 # --- Sincronitzacio de capes PPU i canals APU entre menu principal i finestres Dev ---
 function Sync-PpuLayerChecks {
-    $miLayerBg.Checked = $script:emu.LayerBg
-    $miLayerWin.Checked = $script:emu.LayerWin
-    $miLayerObj.Checked = $script:emu.LayerObj
+    $script:miLayerBg.Checked = $script:emu.LayerBg
+    $script:miLayerWin.Checked = $script:emu.LayerWin
+    $script:miLayerObj.Checked = $script:emu.LayerObj
     if ($null -ne $script:chkDevBg)  { $script:chkDevBg.Checked  = $script:emu.LayerBg }
     if ($null -ne $script:chkDevWin) { $script:chkDevWin.Checked = $script:emu.LayerWin }
     if ($null -ne $script:chkDevObj) { $script:chkDevObj.Checked = $script:emu.LayerObj }
 }
 
 function Sync-ApuChannelChecks {
-    $miCh1.Checked = $script:emu.Audio.EnableCh1
-    $miCh2.Checked = $script:emu.Audio.EnableCh2
-    $miCh3.Checked = $script:emu.Audio.EnableCh3
-    $miCh4.Checked = $script:emu.Audio.EnableCh4
+    $script:miCh1.Checked = $script:emu.Audio.EnableCh1
+    $script:miCh2.Checked = $script:emu.Audio.EnableCh2
+    $script:miCh3.Checked = $script:emu.Audio.EnableCh3
+    $script:miCh4.Checked = $script:emu.Audio.EnableCh4
     if ($null -ne $script:chkScopeCh1) { $script:chkScopeCh1.Checked = $script:emu.Audio.EnableCh1 }
     if ($null -ne $script:chkScopeCh2) { $script:chkScopeCh2.Checked = $script:emu.Audio.EnableCh2 }
     if ($null -ne $script:chkScopeCh3) { $script:chkScopeCh3.Checked = $script:emu.Audio.EnableCh3 }
@@ -3096,7 +3086,7 @@ function Sync-ApuChannelChecks {
 }
 
 # ==============================================================================
-# FINESTRES DEV (FASE 1)
+# FINESTRES DEV (FASE 1) - Tots els callbacks usen $s i $script:*
 # ==============================================================================
 
 function Show-VramViewer {
@@ -3111,7 +3101,7 @@ function Show-VramViewer {
         $vf.FormBorderStyle = "FixedDialog"
         $vf.MaximizeBox = $false
         $vf.StartPosition = "Manual"
-        $vf.Location = New-Object System.Drawing.Point(([Math]::Max(20, $form.Right + 10)), ([Math]::Max(20, $form.Top)))
+        $vf.Location = New-Object System.Drawing.Point(([Math]::Max(20, $script:form.Right + 10)), ([Math]::Max(20, $script:form.Top)))
         $vf.BackColor = $bgDark
         $vf.ForeColor = $fgLight
 
@@ -3131,21 +3121,21 @@ function Show-VramViewer {
         $chkBg.Location = New-Object System.Drawing.Point(86, 8)
         $chkBg.AutoSize = $true
         $chkBg.Checked = $script:emu.LayerBg
-        $chkBg.Add_Click({ $script:emu.LayerBg = $chkBg.Checked; Sync-PpuLayerChecks })
+        $chkBg.Add_Click({ param($s, $e) $script:emu.LayerBg = $s.Checked; Sync-PpuLayerChecks })
 
         $chkWin = New-Object System.Windows.Forms.CheckBox
         $chkWin.Text = "Window"
         $chkWin.Location = New-Object System.Drawing.Point(180, 8)
         $chkWin.AutoSize = $true
         $chkWin.Checked = $script:emu.LayerWin
-        $chkWin.Add_Click({ $script:emu.LayerWin = $chkWin.Checked; Sync-PpuLayerChecks })
+        $chkWin.Add_Click({ param($s, $e) $script:emu.LayerWin = $s.Checked; Sync-PpuLayerChecks })
 
         $chkObj = New-Object System.Windows.Forms.CheckBox
         $chkObj.Text = "Sprites (OBJ)"
         $chkObj.Location = New-Object System.Drawing.Point(254, 8)
         $chkObj.AutoSize = $true
         $chkObj.Checked = $script:emu.LayerObj
-        $chkObj.Add_Click({ $script:emu.LayerObj = $chkObj.Checked; Sync-PpuLayerChecks })
+        $chkObj.Add_Click({ param($s, $e) $script:emu.LayerObj = $s.Checked; Sync-PpuLayerChecks })
 
         $chkBgp = New-Object System.Windows.Forms.CheckBox
         $chkBgp.Text = "Paleta BGP a Tiles"
@@ -3207,15 +3197,12 @@ function Show-VramViewer {
         # Canvases C# natius
         $tilesC = New-Object GbDmgV6Dev.VramTilesCanvas
         $tilesC.Location = New-Object System.Drawing.Point(10, 98)
+        $tilesC.ShowGrid = $chkGrid.Checked
 
         $mapC = New-Object GbDmgV6Dev.TilemapCanvas
         $mapC.Location = New-Object System.Drawing.Point(284, 98)
-
-        $chkVp.Add_CheckedChanged({ $mapC.ShowViewport = $chkVp.Checked; $mapC.Invalidate() })
-        $chkGrid.Add_CheckedChanged({
-            $tilesC.ShowGrid = $chkGrid.Checked; $tilesC.Invalidate()
-            $mapC.ShowGrid = $chkGrid.Checked; $mapC.Invalidate()
-        })
+        $mapC.ShowViewport = $chkVp.Checked
+        $mapC.ShowGrid = $chkGrid.Checked
 
         # Registres PPU sota el visor de tiles
         $regLbl = New-Object System.Windows.Forms.Label
@@ -3235,6 +3222,30 @@ function Show-VramViewer {
         $hoverLbl.ForeColor = [System.Drawing.Color]::Cyan
         $hoverLbl.Text = "Passa el ratoli sobre un tile o el tilemap per inspeccionar adreces."
 
+        # Desa referencies a ambit $script: abans de connectar els esdeveniments
+        $script:vramForm = $vf
+        $script:vramTilesCanvas = $tilesC
+        $script:tilemapCanvas = $mapC
+        $script:vramRegLabel = $regLbl
+        $script:vramHoverLabel = $hoverLbl
+        $script:chkVramBgp = $chkBgp
+        $script:cmbMapSel = $cmbMap
+        $script:cmbAddrSel = $cmbAddr
+        $script:chkDevBg = $chkBg
+        $script:chkDevWin = $chkWin
+        $script:chkDevObj = $chkObj
+
+        $chkVp.Add_CheckedChanged({
+            param($s, $e)
+            $script:tilemapCanvas.ShowViewport = $s.Checked
+            $script:tilemapCanvas.Invalidate()
+        })
+        $chkGrid.Add_CheckedChanged({
+            param($s, $e)
+            $script:vramTilesCanvas.ShowGrid = $s.Checked; $script:vramTilesCanvas.Invalidate()
+            $script:tilemapCanvas.ShowGrid = $s.Checked; $script:tilemapCanvas.Invalidate()
+        })
+
         $tilesC.Add_MouseMove({
             param($s, $e)
             $tx = [int]([Math]::Floor($e.X / 16))
@@ -3245,7 +3256,7 @@ function Show-VramViewer {
                 $addr = 0x8000 + ($idx * 16)
                 $blk = [int]([Math]::Floor($idx / 128))
                 $idInBlk = $idx % 128
-                $hoverLbl.Text = ('VRAM Tile #{0:D3} (Bloc {1} ID=${2:X2})  Adreca=${3:X4}..${4:X4}' -f $idx, $blk, $idInBlk, $addr, ($addr + 15))
+                $script:vramHoverLabel.Text = ('VRAM Tile #{0:D3} (Bloc {1} ID=${2:X2})  Adreca=${3:X4}..${4:X4}' -f $idx, $blk, $idInBlk, $addr, ($addr + 15))
                 $s.Invalidate()
             }
         })
@@ -3257,7 +3268,7 @@ function Show-VramViewer {
             $ty = [int]([Math]::Floor($e.Y / 16))
             if ($tx -ge 0 -and $tx -lt 32 -and $ty -ge 0 -and $ty -lt 32) {
                 $s.HoverTileX = $tx; $s.HoverTileY = $ty
-                $hoverLbl.Text = $script:emu.GetTilemapHoverInfo($tx, $ty, $cmbMap.SelectedIndex, $cmbAddr.SelectedIndex)
+                $script:vramHoverLabel.Text = $script:emu.GetTilemapHoverInfo($tx, $ty, $script:cmbMapSel.SelectedIndex, $script:cmbAddrSel.SelectedIndex)
                 $s.Invalidate()
             }
         })
@@ -3272,18 +3283,6 @@ function Show-VramViewer {
                 $s.Hide()
             }
         })
-
-        $script:vramForm = $vf
-        $script:vramTilesCanvas = $tilesC
-        $script:tilemapCanvas = $mapC
-        $script:vramRegLabel = $regLbl
-        $script:vramHoverLabel = $hoverLbl
-        $script:chkVramBgp = $chkBgp
-        $script:cmbMapSel = $cmbMap
-        $script:cmbAddrSel = $cmbAddr
-        $script:chkDevBg = $chkBg
-        $script:chkDevWin = $chkWin
-        $script:chkDevObj = $chkObj
     }
 
     Sync-PpuLayerChecks
@@ -3299,7 +3298,7 @@ function Show-SerialConsole {
         $sf.ClientSize = New-Object System.Drawing.Size(540, 380)
         $sf.MinimumSize = New-Object System.Drawing.Size(420, 240)
         $sf.StartPosition = "Manual"
-        $sf.Location = New-Object System.Drawing.Point(([Math]::Max(20, $form.Left + 40)), ([Math]::Max(20, $form.Top + 60)))
+        $sf.Location = New-Object System.Drawing.Point(([Math]::Max(20, $script:form.Left + 40)), ([Math]::Max(20, $script:form.Top + 60)))
         $sf.BackColor = $bgDark
         $sf.ForeColor = [System.Drawing.Color]::Gainsboro
 
@@ -3350,13 +3349,21 @@ function Show-SerialConsole {
         $tb.ForeColor = [System.Drawing.Color]::FromArgb(136, 224, 128)
         $tb.BorderStyle = "None"
 
+        $script:serialForm = $sf
+        $script:serialBox = $tb
+        $script:serialInfoLabel = $lblInfo
+        $script:chkSerialHex = $chkHex
+        $script:chkSerialAutoScroll = $chkAuto
+
         $btnCopy.Add_Click({
-            if ($tb.Text.Length -gt 0) { [System.Windows.Forms.Clipboard]::SetText($tb.Text) }
+            if ($script:serialBox.Text.Length -gt 0) {
+                [System.Windows.Forms.Clipboard]::SetText($script:serialBox.Text)
+            }
         })
         $btnClear.Add_Click({
             $script:emu.ClearSerialLog()
             $script:lastSerialBytes = -1
-            $tb.Text = ""
+            $script:serialBox.Text = ""
         })
         $chkHex.Add_CheckedChanged({ $script:lastSerialBytes = -1 })
 
@@ -3370,12 +3377,6 @@ function Show-SerialConsole {
                 $s.Hide()
             }
         })
-
-        $script:serialForm = $sf
-        $script:serialBox = $tb
-        $script:serialInfoLabel = $lblInfo
-        $script:chkSerialHex = $chkHex
-        $script:chkSerialAutoScroll = $chkAuto
     }
 
     $script:lastSerialBytes = -1
@@ -3390,7 +3391,7 @@ function Show-ApuScope {
         $af.ClientSize = New-Object System.Drawing.Size(700, 480)
         $af.MinimumSize = New-Object System.Drawing.Size(540, 380)
         $af.StartPosition = "Manual"
-        $af.Location = New-Object System.Drawing.Point(([Math]::Max(20, $form.Left + 80)), ([Math]::Max(20, $form.Top + 100)))
+        $af.Location = New-Object System.Drawing.Point(([Math]::Max(20, $script:form.Left + 80)), ([Math]::Max(20, $script:form.Top + 100)))
         $af.BackColor = [System.Drawing.Color]::FromArgb(18, 20, 24)
         $af.ForeColor = [System.Drawing.Color]::Gainsboro
 
@@ -3405,16 +3406,22 @@ function Show-ApuScope {
         $c4 = New-Object System.Windows.Forms.CheckBox; $c4.Text = "CH4 Noise";    $c4.Location = New-Object System.Drawing.Point(315, 7); $c4.AutoSize = $true; $c4.Checked = $script:emu.Audio.EnableCh4
         $cTr = New-Object System.Windows.Forms.CheckBox; $cTr.Text = "Trigger estable"; $cTr.Location = New-Object System.Drawing.Point(420, 7); $cTr.AutoSize = $true; $cTr.Checked = $true
 
-        $c1.Add_Click({ $script:emu.Audio.EnableCh1 = $c1.Checked; Sync-ApuChannelChecks })
-        $c2.Add_Click({ $script:emu.Audio.EnableCh2 = $c2.Checked; Sync-ApuChannelChecks })
-        $c3.Add_Click({ $script:emu.Audio.EnableCh3 = $c3.Checked; Sync-ApuChannelChecks })
-        $c4.Add_Click({ $script:emu.Audio.EnableCh4 = $c4.Checked; Sync-ApuChannelChecks })
+        $sc = New-Object GbDmgV6Dev.ApuScopeCanvas
+
+        $script:scopeForm = $af
+        $script:scopeCanvas = $sc
+        $script:chkScopeCh1 = $c1
+        $script:chkScopeCh2 = $c2
+        $script:chkScopeCh3 = $c3
+        $script:chkScopeCh4 = $c4
+
+        $c1.Add_Click({ param($s, $e) $script:emu.Audio.EnableCh1 = $s.Checked; Sync-ApuChannelChecks })
+        $c2.Add_Click({ param($s, $e) $script:emu.Audio.EnableCh2 = $s.Checked; Sync-ApuChannelChecks })
+        $c3.Add_Click({ param($s, $e) $script:emu.Audio.EnableCh3 = $s.Checked; Sync-ApuChannelChecks })
+        $c4.Add_Click({ param($s, $e) $script:emu.Audio.EnableCh4 = $s.Checked; Sync-ApuChannelChecks })
+        $cTr.Add_CheckedChanged({ param($s, $e) $script:scopeCanvas.StabilizeTrigger = $s.Checked })
 
         $topBar.Controls.AddRange(@($c1, $c2, $c3, $c4, $cTr))
-
-        $sc = New-Object GbDmgV6Dev.ApuScopeCanvas
-        $cTr.Add_CheckedChanged({ $sc.StabilizeTrigger = $cTr.Checked })
-
         $af.Controls.Add($sc)
         $af.Controls.Add($topBar)
 
@@ -3426,13 +3433,6 @@ function Show-ApuScope {
                 $script:emu.Audio.ScopeCaptureEnabled = $false
             }
         })
-
-        $script:scopeForm = $af
-        $script:scopeCanvas = $sc
-        $script:chkScopeCh1 = $c1
-        $script:chkScopeCh2 = $c2
-        $script:chkScopeCh3 = $c3
-        $script:chkScopeCh4 = $c4
     }
 
     Sync-ApuChannelChecks
@@ -3442,30 +3442,30 @@ function Show-ApuScope {
 }
 
 # --- Interficie principal WinForms ---
-$form = New-Object System.Windows.Forms.Form
-$form.Text = "Game Boy DMG [Dev] - PowerShell"
-$form.MinimumSize = New-Object System.Drawing.Size(340, 360)
-$form.StartPosition = "CenterScreen"
-$form.BackColor = [System.Drawing.Color]::Black
-$form.KeyPreview = $true
-$form.AllowDrop = $true
+$script:form = New-Object System.Windows.Forms.Form
+$script:form.Text = "Game Boy DMG [Dev] - PowerShell"
+$script:form.MinimumSize = New-Object System.Drawing.Size(340, 360)
+$script:form.StartPosition = "CenterScreen"
+$script:form.BackColor = [System.Drawing.Color]::Black
+$script:form.KeyPreview = $true
+$script:form.AllowDrop = $true
 
 # Menu
-$menuStrip = New-Object System.Windows.Forms.MenuStrip
+$script:menuStrip = New-Object System.Windows.Forms.MenuStrip
 $mFile = New-Object System.Windows.Forms.ToolStripMenuItem("&Arxiu")
 $miOpen = New-Object System.Windows.Forms.ToolStripMenuItem("&Obrir ROM (.gb)...")
 $miOpen.ShortcutKeys = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::O
 $miSaveState = New-Object System.Windows.Forms.ToolStripMenuItem("Desar Save State (F9)")
 $miLoadState = New-Object System.Windows.Forms.ToolStripMenuItem("Carregar Save State (F10)")
 $mSlot = New-Object System.Windows.Forms.ToolStripMenuItem("Ranura Save State (1-5)")
-$slotItems = @()
+$script:slotItems = @()
 for ($s = 1; $s -le 5; $s++) {
     $si = New-Object System.Windows.Forms.ToolStripMenuItem("Slot $s")
     $si.Tag = $s
     $si.Checked = ($s -eq 1)
     $si.Add_Click({ param($sender, $e) Select-StateSlot $sender.Tag })
     $mSlot.DropDownItems.Add($si) | Out-Null
-    $slotItems += $si
+    $script:slotItems += $si
 }
 $miReset = New-Object System.Windows.Forms.ToolStripMenuItem("&Reiniciar (R)")
 $miPause = New-Object System.Windows.Forms.ToolStripMenuItem("&Pausa (P)")
@@ -3481,43 +3481,43 @@ $mFile.DropDownItems.AddRange(@(
 ))
 
 $mVideo = New-Object System.Windows.Forms.ToolStripMenuItem("&Video")
-$miBlend = New-Object System.Windows.Forms.ToolStripMenuItem("LCD Ghosting / Anti-parpelleig (F5)")
-$miBlend.Checked = $true
-$miIntScale = New-Object System.Windows.Forms.ToolStripMenuItem("Escalat enter exacte 1x/2x/3x/4x (F6)")
-$miIntScale.Checked = $true
-$miVSync = New-Object System.Windows.Forms.ToolStripMenuItem("VSync amb DWM (F7)")
-$miVSync.Checked = $true
-$miSmooth = New-Object System.Windows.Forms.ToolStripMenuItem("Filtre suau bilineal (F8)")
-$miSmooth.Checked = $false
-$mVideo.DropDownItems.AddRange(@($miBlend, $miIntScale, $miVSync, $miSmooth))
+$script:miBlend = New-Object System.Windows.Forms.ToolStripMenuItem("LCD Ghosting / Anti-parpelleig (F5)")
+$script:miBlend.Checked = $true
+$script:miIntScale = New-Object System.Windows.Forms.ToolStripMenuItem("Escalat enter exacte 1x/2x/3x/4x (F6)")
+$script:miIntScale.Checked = $true
+$script:miVSync = New-Object System.Windows.Forms.ToolStripMenuItem("VSync amb DWM (F7)")
+$script:miVSync.Checked = $true
+$script:miSmooth = New-Object System.Windows.Forms.ToolStripMenuItem("Filtre suau bilineal (F8)")
+$script:miSmooth.Checked = $false
+$mVideo.DropDownItems.AddRange(@($script:miBlend, $script:miIntScale, $script:miVSync, $script:miSmooth))
 
 $mAudio = New-Object System.Windows.Forms.ToolStripMenuItem("A&udio")
-$miMute = New-Object System.Windows.Forms.ToolStripMenuItem("Silenciar (M)")
+$script:miMute = New-Object System.Windows.Forms.ToolStripMenuItem("Silenciar (M)")
 $miVolUp = New-Object System.Windows.Forms.ToolStripMenuItem("Pujar volum (+)")
 $miVolDown = New-Object System.Windows.Forms.ToolStripMenuItem("Baixar volum (-)")
-$miCh1 = New-Object System.Windows.Forms.ToolStripMenuItem("Canal 1: Pulse + Sweep"); $miCh1.Checked = $true
-$miCh2 = New-Object System.Windows.Forms.ToolStripMenuItem("Canal 2: Pulse");         $miCh2.Checked = $true
-$miCh3 = New-Object System.Windows.Forms.ToolStripMenuItem("Canal 3: Wave");          $miCh3.Checked = $true
-$miCh4 = New-Object System.Windows.Forms.ToolStripMenuItem("Canal 4: Noise");         $miCh4.Checked = $true
+$script:miCh1 = New-Object System.Windows.Forms.ToolStripMenuItem("Canal 1: Pulse + Sweep"); $script:miCh1.Checked = $true
+$script:miCh2 = New-Object System.Windows.Forms.ToolStripMenuItem("Canal 2: Pulse");         $script:miCh2.Checked = $true
+$script:miCh3 = New-Object System.Windows.Forms.ToolStripMenuItem("Canal 3: Wave");          $script:miCh3.Checked = $true
+$script:miCh4 = New-Object System.Windows.Forms.ToolStripMenuItem("Canal 4: Noise");         $script:miCh4.Checked = $true
 $miTestTone = New-Object System.Windows.Forms.ToolStripMenuItem("Provar so (to 440 Hz)")
 $miAudioDiag = New-Object System.Windows.Forms.ToolStripMenuItem("Diagnostic d'audio...")
 $mAudio.DropDownItems.AddRange(@(
-    $miMute, $miVolUp, $miVolDown,
+    $script:miMute, $miVolUp, $miVolDown,
     (New-Object System.Windows.Forms.ToolStripSeparator),
-    $miCh1, $miCh2, $miCh3, $miCh4,
+    $script:miCh1, $script:miCh2, $script:miCh3, $script:miCh4,
     (New-Object System.Windows.Forms.ToolStripSeparator),
     $miTestTone, $miAudioDiag
 ))
 
 $mPal = New-Object System.Windows.Forms.ToolStripMenuItem("&Paleta")
-for ($i = 0; $i -lt $palettes.Count; $i++) {
-    $item = New-Object System.Windows.Forms.ToolStripMenuItem("$($palettes[$i].Name) (F$($i+1))")
+for ($i = 0; $i -lt $script:palettes.Count; $i++) {
+    $item = New-Object System.Windows.Forms.ToolStripMenuItem("$($script:palettes[$i].Name) (F$($i+1))")
     $item.Tag = $i
     $item.Add_Click({ param($s, $e) Set-GbPalette $s.Tag })
     $mPal.DropDownItems.Add($item) | Out-Null
 }
 
-# Nou menu Dev (Fase 1)
+# Menu Dev (Fase 1)
 $mDev = New-Object System.Windows.Forms.ToolStripMenuItem("&Dev")
 $miDevVram = New-Object System.Windows.Forms.ToolStripMenuItem("Visor VRAM i Tilemaps")
 $miDevVram.ShortcutKeys = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D1
@@ -3525,14 +3525,14 @@ $miDevSerial = New-Object System.Windows.Forms.ToolStripMenuItem("Consola Port S
 $miDevSerial.ShortcutKeys = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D2
 $miDevScope = New-Object System.Windows.Forms.ToolStripMenuItem("Oscil·loscopi APU (4 Canals)")
 $miDevScope.ShortcutKeys = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D3
-$miLayerBg  = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Background");    $miLayerBg.Checked = $true
-$miLayerWin = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Window");        $miLayerWin.Checked = $true
-$miLayerObj = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Sprites (OBJ)"); $miLayerObj.Checked = $true
+$script:miLayerBg  = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Background");    $script:miLayerBg.Checked = $true
+$script:miLayerWin = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Window");        $script:miLayerWin.Checked = $true
+$script:miLayerObj = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Sprites (OBJ)"); $script:miLayerObj.Checked = $true
 $miDevAll = New-Object System.Windows.Forms.ToolStripMenuItem("Obrir totes les eines Dev")
 $mDev.DropDownItems.AddRange(@(
     $miDevVram, $miDevSerial, $miDevScope,
     (New-Object System.Windows.Forms.ToolStripSeparator),
-    $miLayerBg, $miLayerWin, $miLayerObj,
+    $script:miLayerBg, $script:miLayerWin, $script:miLayerObj,
     (New-Object System.Windows.Forms.ToolStripSeparator),
     $miDevAll
 ))
@@ -3544,8 +3544,9 @@ $miHelp = New-Object System.Windows.Forms.ToolStripMenuItem("Veure controls i dr
 $mCtrl.DropDownItems.AddRange(@($miSwapAB, (New-Object System.Windows.Forms.ToolStripSeparator), $miHelp))
 
 $miSwapAB.Add_Click({
+    param($s, $e)
     $script:gamepad.SwapAB = -not $script:gamepad.SwapAB
-    $miSwapAB.Checked = $script:gamepad.SwapAB
+    $s.Checked = $script:gamepad.SwapAB
 })
 
 $miHelp.Add_Click({
@@ -3580,52 +3581,52 @@ Video i Audio:
     [System.Windows.Forms.MessageBox]::Show($msg, "Controls Game Boy DMG [Dev]", "OK", "Information") | Out-Null
 })
 
-$menuStrip.Items.AddRange(@($mFile, $mVideo, $mAudio, $mPal, $mDev, $mCtrl))
-$form.MainMenuStrip = $menuStrip
+$script:menuStrip.Items.AddRange(@($mFile, $mVideo, $mAudio, $mPal, $mDev, $mCtrl))
+$script:form.MainMenuStrip = $script:menuStrip
 
 # Barra d'estat (tema fosc amb alt contrast)
-$statusStrip = New-Object System.Windows.Forms.StatusStrip
-$statusStrip.BackColor = [System.Drawing.Color]::FromArgb(30, 30, 30)
-$statusStrip.ForeColor = [System.Drawing.Color]::Gainsboro
-$statusStrip.SizingGrip = $false
+$script:statusStrip = New-Object System.Windows.Forms.StatusStrip
+$script:statusStrip.BackColor = [System.Drawing.Color]::FromArgb(30, 30, 30)
+$script:statusStrip.ForeColor = [System.Drawing.Color]::Gainsboro
+$script:statusStrip.SizingGrip = $false
 
-$statusLabel = New-Object System.Windows.Forms.ToolStripStatusLabel($script:baseStatusText)
-$statusLabel.Spring = $true
-$statusLabel.TextAlign = "MiddleLeft"
-$statusLabel.ForeColor = [System.Drawing.Color]::Gainsboro
+$script:statusLabel = New-Object System.Windows.Forms.ToolStripStatusLabel($script:baseStatusText)
+$script:statusLabel.Spring = $true
+$script:statusLabel.TextAlign = "MiddleLeft"
+$script:statusLabel.ForeColor = [System.Drawing.Color]::Gainsboro
 
-$fpsLabel = New-Object System.Windows.Forms.ToolStripStatusLabel("0 FPS")
-$fpsLabel.ForeColor = [System.Drawing.Color]::White
+$script:fpsLabel = New-Object System.Windows.Forms.ToolStripStatusLabel("0 FPS")
+$script:fpsLabel.ForeColor = [System.Drawing.Color]::White
 
-$statusStrip.Items.AddRange(@($statusLabel, $fpsLabel))
+$script:statusStrip.Items.AddRange(@($script:statusLabel, $script:fpsLabel))
 
-$form.Controls.Add($script:canvas)
-$form.Controls.Add($statusStrip)
-$form.Controls.Add($menuStrip)
+$script:form.Controls.Add($script:canvas)
+$script:form.Controls.Add($script:statusStrip)
+$script:form.Controls.Add($script:menuStrip)
 
 # Funcions de commutacio
-function Toggle-Blend { $script:runner.FrameBlend = -not $script:runner.FrameBlend; $miBlend.Checked = $script:runner.FrameBlend; $script:runner.ForceRepaint() }
-function Toggle-IntScale { $script:canvas.IntegerScale = -not $script:canvas.IntegerScale; $miIntScale.Checked = $script:canvas.IntegerScale; $script:canvas.Invalidate() }
-function Toggle-VSync { $script:runner.VSync = -not $script:runner.VSync; $miVSync.Checked = $script:runner.VSync }
-function Toggle-Smooth { $script:canvas.SmoothFilter = -not $script:canvas.SmoothFilter; $miSmooth.Checked = $script:canvas.SmoothFilter; $script:canvas.Invalidate() }
-function Toggle-Mute { $script:emu.Audio.Muted = -not $script:emu.Audio.Muted; $miMute.Checked = $script:emu.Audio.Muted }
+function Toggle-Blend { $script:runner.FrameBlend = -not $script:runner.FrameBlend; $script:miBlend.Checked = $script:runner.FrameBlend; $script:runner.ForceRepaint() }
+function Toggle-IntScale { $script:canvas.IntegerScale = -not $script:canvas.IntegerScale; $script:miIntScale.Checked = $script:canvas.IntegerScale; $script:canvas.Invalidate() }
+function Toggle-VSync { $script:runner.VSync = -not $script:runner.VSync; $script:miVSync.Checked = $script:runner.VSync }
+function Toggle-Smooth { $script:canvas.SmoothFilter = -not $script:canvas.SmoothFilter; $script:miSmooth.Checked = $script:canvas.SmoothFilter; $script:canvas.Invalidate() }
+function Toggle-Mute { $script:emu.Audio.Muted = -not $script:emu.Audio.Muted; $script:miMute.Checked = $script:emu.Audio.Muted }
 function Adjust-Volume([float]$delta) {
     $v = [Math]::Max(0.0, [Math]::Min(1.0, [Math]::Round($script:emu.Audio.UserVolume + $delta, 2)))
     $script:emu.Audio.UserVolume = [float]$v
-    if ($v -gt 0 -and $script:emu.Audio.Muted) { $script:emu.Audio.Muted = $false; $miMute.Checked = $false }
+    if ($v -gt 0 -and $script:emu.Audio.Muted) { $script:emu.Audio.Muted = $false; $script:miMute.Checked = $false }
 }
 
-$miBlend.Add_Click({ Toggle-Blend })
-$miIntScale.Add_Click({ Toggle-IntScale })
-$miVSync.Add_Click({ Toggle-VSync })
-$miSmooth.Add_Click({ Toggle-Smooth })
-$miMute.Add_Click({ Toggle-Mute })
+$script:miBlend.Add_Click({ Toggle-Blend })
+$script:miIntScale.Add_Click({ Toggle-IntScale })
+$script:miVSync.Add_Click({ Toggle-VSync })
+$script:miSmooth.Add_Click({ Toggle-Smooth })
+$script:miMute.Add_Click({ Toggle-Mute })
 $miVolUp.Add_Click({ Adjust-Volume 0.1 })
 $miVolDown.Add_Click({ Adjust-Volume -0.1 })
-$miCh1.Add_Click({ $script:emu.Audio.EnableCh1 = -not $script:emu.Audio.EnableCh1; Sync-ApuChannelChecks })
-$miCh2.Add_Click({ $script:emu.Audio.EnableCh2 = -not $script:emu.Audio.EnableCh2; Sync-ApuChannelChecks })
-$miCh3.Add_Click({ $script:emu.Audio.EnableCh3 = -not $script:emu.Audio.EnableCh3; Sync-ApuChannelChecks })
-$miCh4.Add_Click({ $script:emu.Audio.EnableCh4 = -not $script:emu.Audio.EnableCh4; Sync-ApuChannelChecks })
+$script:miCh1.Add_Click({ $script:emu.Audio.EnableCh1 = -not $script:emu.Audio.EnableCh1; Sync-ApuChannelChecks })
+$script:miCh2.Add_Click({ $script:emu.Audio.EnableCh2 = -not $script:emu.Audio.EnableCh2; Sync-ApuChannelChecks })
+$script:miCh3.Add_Click({ $script:emu.Audio.EnableCh3 = -not $script:emu.Audio.EnableCh3; Sync-ApuChannelChecks })
+$script:miCh4.Add_Click({ $script:emu.Audio.EnableCh4 = -not $script:emu.Audio.EnableCh4; Sync-ApuChannelChecks })
 $miTestTone.Add_Click({ $script:audio.PlayTestTone() })
 $miAudioDiag.Add_Click({
     [System.Windows.Forms.MessageBox]::Show($script:emu.Audio.GetDiagnosticText(), "Diagnostic d'audio", "OK", "Information") | Out-Null
@@ -3634,9 +3635,9 @@ $miAudioDiag.Add_Click({
 $miDevVram.Add_Click({ Show-VramViewer })
 $miDevSerial.Add_Click({ Show-SerialConsole })
 $miDevScope.Add_Click({ Show-ApuScope })
-$miLayerBg.Add_Click({ $script:emu.LayerBg = -not $script:emu.LayerBg; Sync-PpuLayerChecks })
-$miLayerWin.Add_Click({ $script:emu.LayerWin = -not $script:emu.LayerWin; Sync-PpuLayerChecks })
-$miLayerObj.Add_Click({ $script:emu.LayerObj = -not $script:emu.LayerObj; Sync-PpuLayerChecks })
+$script:miLayerBg.Add_Click({ $script:emu.LayerBg = -not $script:emu.LayerBg; Sync-PpuLayerChecks })
+$script:miLayerWin.Add_Click({ $script:emu.LayerWin = -not $script:emu.LayerWin; Sync-PpuLayerChecks })
+$script:miLayerObj.Add_Click({ $script:emu.LayerObj = -not $script:emu.LayerObj; Sync-PpuLayerChecks })
 $miDevAll.Add_Click({ Show-VramViewer; Show-SerialConsole; Show-ApuScope })
 
 $miOpen.Add_Click({
@@ -3648,19 +3649,19 @@ $miSaveState.Add_Click({ Save-CurrentState })
 $miLoadState.Add_Click({ Load-CurrentState })
 $miReset.Add_Click({ if ($script:emu.RomLoaded) { $script:emu.Reset() } })
 $miPause.Add_Click({ $script:runner.Paused = -not $script:runner.Paused })
-$miExit.Add_Click({ $form.Close() })
+$miExit.Add_Click({ $script:form.Close() })
 
-$form.Add_DragEnter({
+$script:form.Add_DragEnter({
     param($s, $e)
     if ($e.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) { $e.Effect = [System.Windows.Forms.DragDropEffects]::Copy }
 })
-$form.Add_DragDrop({
+$script:form.Add_DragDrop({
     param($s, $e)
     $files = $e.Data.GetData([System.Windows.Forms.DataFormats]::FileDrop)
     if ($files.Length -gt 0) { Load-GbRom $files[0] }
 })
 
-$keyMap = @{
+$script:keyMap = @{
     [System.Windows.Forms.Keys]::Right    = 0
     [System.Windows.Forms.Keys]::D        = 0
     [System.Windows.Forms.Keys]::Left     = 1
@@ -3678,11 +3679,11 @@ $keyMap = @{
     [System.Windows.Forms.Keys]::Return   = 7
 }
 
-$form.Add_KeyDown({
+$script:form.Add_KeyDown({
     param($s, $e)
-    if ($e.Control) { return } # Deixa que el MenuStrip gestioni Ctrl+O, Ctrl+1..3
-    if ($keyMap.ContainsKey($e.KeyCode)) {
-        $script:emu.SetKey($keyMap[$e.KeyCode], $true)
+    if ($e.Control) { return }
+    if ($script:keyMap.ContainsKey($e.KeyCode)) {
+        $script:emu.SetKey($script:keyMap[$e.KeyCode], $true)
         $e.SuppressKeyPress = $true
         return
     }
@@ -3713,10 +3714,10 @@ $form.Add_KeyDown({
     }
 })
 
-$form.Add_KeyUp({
+$script:form.Add_KeyUp({
     param($s, $e)
-    if ($keyMap.ContainsKey($e.KeyCode)) {
-        $script:emu.SetKey($keyMap[$e.KeyCode], $false)
+    if ($script:keyMap.ContainsKey($e.KeyCode)) {
+        $script:emu.SetKey($script:keyMap[$e.KeyCode], $false)
         $e.SuppressKeyPress = $true
         return
     }
@@ -3727,9 +3728,9 @@ $form.Add_KeyUp({
 })
 
 # Timer de refresc d'eines Dev (~20 Hz nomes quan alguna finestra Dev es visible)
-$devTimer = New-Object System.Windows.Forms.Timer
-$devTimer.Interval = 50
-$devTimer.Add_Tick({
+$script:devTimer = New-Object System.Windows.Forms.Timer
+$script:devTimer.Interval = 50
+$script:devTimer.Add_Tick({
     if ($null -ne $script:vramForm -and -not $script:vramForm.IsDisposed -and $script:vramForm.Visible) {
         $script:emu.RenderVramTiles($script:vramTilesCanvas.Pixels, $script:chkVramBgp.Checked)
         $script:vramTilesCanvas.Invalidate()
@@ -3776,14 +3777,14 @@ $devTimer.Add_Tick({
 })
 
 # Timer lleuger per barra d'estat i auto-desat .sav
-$uiTimer = New-Object System.Windows.Forms.Timer
-$uiTimer.Interval = 500
-$uiTimer.Add_Tick({
+$script:uiTimer = New-Object System.Windows.Forms.Timer
+$script:uiTimer.Interval = 500
+$script:uiTimer.Add_Tick({
     Save-BatteryRam $true
 
     if ($script:toastUntil -ne [DateTime]::MinValue -and [DateTime]::Now -ge $script:toastUntil) {
         $script:toastUntil = [DateTime]::MinValue
-        $statusLabel.Text = $script:baseStatusText
+        $script:statusLabel.Text = $script:baseStatusText
     }
 
     $tag = if ($script:runner.Paused) { " [PAUSA]" } elseif ($script:runner.ActiveTurbo) { " [TURBO]" } else { "" }
@@ -3806,22 +3807,22 @@ $uiTimer.Add_Tick({
     }
 
     $padStr = if ($script:gamepad.Connected) { "  |  Pad$($script:gamepad.ConnectedIndex + 1)" } else { "" }
-    $fpsLabel.Text = "$($script:runner.CurrentFps) FPS$tag  |  S$($script:stateSlot)  |  $volStr$padStr"
+    $script:fpsLabel.Text = "$($script:runner.CurrentFps) FPS$tag  |  S$($script:stateSlot)  |  $volStr$padStr"
 })
 
-$form.Add_Shown({
-    $form.ClientSize = New-Object System.Drawing.Size(640, (576 + $menuStrip.Height + $statusStrip.Height))
+$script:form.Add_Shown({
+    $script:form.ClientSize = New-Object System.Drawing.Size(640, (576 + $script:menuStrip.Height + $script:statusStrip.Height))
     $script:runner.ForceRepaint()
-    if ($RomPath) { Load-GbRom $RomPath }
+    if ($script:initialRomPath) { Load-GbRom $script:initialRomPath }
     $script:runner.Start()
-    $uiTimer.Start()
-    $devTimer.Start()
+    $script:uiTimer.Start()
+    $script:devTimer.Start()
 })
 
-$form.Add_FormClosing({
+$script:form.Add_FormClosing({
     $script:isShuttingDown = $true
-    $devTimer.Stop()
-    $uiTimer.Stop()
+    $script:devTimer.Stop()
+    $script:uiTimer.Stop()
     $script:runner.Stop()
     Save-BatteryRam $false
 
@@ -3830,10 +3831,10 @@ $form.Add_FormClosing({
     if ($null -ne $script:scopeForm -and -not $script:scopeForm.IsDisposed) { $script:scopeForm.Close(); $script:scopeForm.Dispose() }
 })
 
-$form.Add_FormClosed({
+$script:form.Add_FormClosed({
     $script:audio.Dispose()
     $script:canvas.Dispose()
     [GbDmgV6Dev.NativeMethods]::timeEndPeriod(1) | Out-Null
 })
 
-[void]$form.ShowDialog()
+[void]$script:form.ShowDialog()
