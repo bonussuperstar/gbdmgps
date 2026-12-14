@@ -1,0 +1,38 @@
+# .gitignore - Game Boy DMG Emulator in PowerShell
+# Codi creat per Gemini
+
+# ROMs i Boot ROMs (no pujar mai al repositori)
+*.gb
+*.gbc
+*.rom
+*.bin
+
+# Partides de bateria i Save States (.st1 - .st5)
+*.sav
+*.srm
+*.st[0-9]
+*.state
+
+# Configuracio local de l'usuari
+GameBoyDMG_config.json
+
+# Executables compilats (ps2exe) i binaris temporals
+*.exe
+*.pdb
+*.dll
+
+# Logs i bolcats de depuracio
+*.log
+*.trace
+*.dmp
+
+# Sistema operatiu i editors
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.bak
+*.tmp

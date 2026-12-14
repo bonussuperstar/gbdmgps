@@ -1,7 +1,9 @@
 ﻿# ==============================================================================
-# GameBoyDMG_Dev.ps1 (v6-Dev - GbDmgV6Dev)
-# Emulador autonom de Nintendo Game Boy (DMG-01) - Edicio Desenvolupadors (Fase 1)
-# Inclou: Visor VRAM/Tilemaps + Capes PPU, Consola Port Serie, Oscil·loscopi APU
+# GameBoyDMG_Dev.ps1 (v7-Dev - GbDmgV7Dev)
+# Emulador autonom de Nintendo Game Boy (DMG-01) - Edicio Desenvolupadors (Fase 2)
+# Inclou: Config JSON (volum/paleta), VRAM/Tilemaps, Port Serie, Oscil·loscopi APU,
+#         Depurador CPU SM83 (Desassemblador, Step, Breakpoints/Watchpoints),
+#         Visor i Editor Hexadecimal de Memoria
 # Codi creat per Gemini
 # ==============================================================================
 
@@ -12,7 +14,7 @@ param(
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-if (-not ([System.Management.Automation.PSTypeName]'GbDmgV6Dev.Emulator').Type) {
+if (-not ([System.Management.Automation.PSTypeName]'GbDmgV7Dev.Emulator').Type) {
     $refAssemblies = @(
         [System.Windows.Forms.Panel].Assembly.Location
         [System.Windows.Forms.IWin32Window].Assembly.Location
@@ -25,7 +27,7 @@ if (-not ([System.Management.Automation.PSTypeName]'GbDmgV6Dev.Emulator').Type) 
     ) | Where-Object { $_ } | Select-Object -Unique
 
     $csharpCode = @'
-// Nucli Game Boy DMG Dev (GbDmgV6Dev - Fase 1) - Codi creat per Gemini
+// Nucli Game Boy DMG Dev (GbDmgV7Dev - Fase 2) - Codi creat per Gemini
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -38,7 +40,7 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
-namespace GbDmgV6Dev
+namespace GbDmgV7Dev
 {
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     public struct WAVEFORMATEX
@@ -87,6 +89,16 @@ namespace GbDmgV6Dev
     public struct PpuSnapshot
     {
         public byte Lcdc, Stat, Scx, Scy, Ly, Lyc, Wy, Wx, Bgp, Obp0, Obp1;
+    }
+
+    public struct CpuSnapshot
+    {
+        public byte A, F, B, C, D, E, H, L;
+        public ushort SP, PC;
+        public bool Ime, Halted;
+        public byte Ie, IfReg, Ly, Lcdc, Stat;
+        public int PpuMode, RomBank, RamBank, MbcType;
+        public long TotalCycles;
     }
 
     public struct ApuChannelInfo
@@ -499,7 +511,7 @@ namespace GbDmgV6Dev
         }
     }
 
-    // APU completa de Game Boy DMG + buffers circulars per a oscil·loscopi de 4 canals
+    // APU completa de Game Boy DMG + buffers circulars per a oscil·loscopi
     public class Apu
     {
         public const double BaseCyclesPerSample = 4194304.0 / WaveOutPlayer.SampleRate;
@@ -1104,6 +1116,27 @@ namespace GbDmgV6Dev
         public volatile bool LayerWin = true;
         public volatile bool LayerObj = true;
 
+        // Depuracio (Fase 2): taules O(1) sense cost quan no hi ha breakpoints actius
+        private readonly bool[] execBreakpoints = new bool[65536];
+        private readonly bool[] writeWatchpoints = new bool[65536];
+        private int bpCount = 0;
+        private int wpCount = 0;
+        private volatile bool hasBreakpoints = false;
+        private volatile bool hasWatchpoints = false;
+        private int tempBreakpoint = -1;
+        private bool skipNextBreakpoint = false;
+        private bool inPoke = false;
+        private ushort currentOpPc = 0x0100;
+        private long totalCycles = 0;
+
+        public volatile bool BreakTriggered = false;
+        public volatile string LastBreakReason = "";
+
+        private static readonly string[] Reg8Names = { "B", "C", "D", "E", "H", "L", "(HL)", "A" };
+        private static readonly string[] AluNames = { "ADD A, ", "ADC A, ", "SUB ", "SBC A, ", "AND ", "XOR ", "OR ", "CP " };
+        private static readonly string[] CbRotNames = { "RLC", "RRC", "RL", "RR", "SLA", "SRA", "SWAP", "SRL" };
+        private static readonly string[] CondNames = { "NZ", "Z", "NC", "C" };
+
         private byte A, F, B, C, D, E, H, L;
         private ushort SP, PC;
         private bool ime;
@@ -1137,7 +1170,6 @@ namespace GbDmgV6Dev
         private int timaCounter;
         private byte tima, tma, tac;
 
-        // Port Serie (0xFF01 SB / 0xFF02 SC)
         private byte serialSb;
         private byte serialSc;
         private bool serialTransferring;
@@ -1219,7 +1251,461 @@ namespace GbDmgV6Dev
             }
         }
 
-        // ================= DEV INSPECTORS (VRAM / TILEMAP / SERIAL) =================
+        // ================= DEV FASE 2: CPU DEBUGGER, BREAKPOINTS & HEX =================
+
+        public CpuSnapshot GetCpuSnapshot()
+        {
+            lock (emuLock)
+            {
+                CpuSnapshot s = new CpuSnapshot();
+                s.A = A; s.F = F; s.B = B; s.C = C; s.D = D; s.E = E; s.H = H; s.L = L;
+                s.SP = SP; s.PC = PC;
+                s.Ime = ime; s.Halted = halted;
+                s.Ie = ie; s.IfReg = ifReg; s.Ly = ly; s.Lcdc = lcdc; s.Stat = stat;
+                s.PpuMode = ppuMode; s.RomBank = romBank; s.RamBank = ramBank; s.MbcType = mbcType;
+                s.TotalCycles = totalCycles;
+                return s;
+            }
+        }
+
+        public string GetStackPreview(int entries)
+        {
+            lock (emuLock)
+            {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < entries; i++)
+                {
+                    ushort a = (ushort)(SP + i * 2);
+                    byte lo = PeekByteInternal(a);
+                    byte hi = PeekByteInternal((ushort)(a + 1));
+                    ushort val = (ushort)((hi << 8) | lo);
+                    if (i > 0) sb.Append("\r\n");
+                    sb.AppendFormat("{0}${1:X4}: ${2:X4}", i == 0 ? ">" : " ", a, val);
+                }
+                return sb.ToString();
+            }
+        }
+
+        public void AddBreakpoint(ushort addr)
+        {
+            lock (emuLock)
+            {
+                if (!execBreakpoints[addr]) { execBreakpoints[addr] = true; bpCount++; hasBreakpoints = true; }
+            }
+        }
+
+        public void RemoveBreakpoint(ushort addr)
+        {
+            lock (emuLock)
+            {
+                if (execBreakpoints[addr]) { execBreakpoints[addr] = false; bpCount--; hasBreakpoints = (bpCount > 0); }
+            }
+        }
+
+        public void ClearBreakpoints()
+        {
+            lock (emuLock)
+            {
+                Array.Clear(execBreakpoints, 0, execBreakpoints.Length);
+                bpCount = 0;
+                hasBreakpoints = false;
+                tempBreakpoint = -1;
+            }
+        }
+
+        public ushort[] GetBreakpoints()
+        {
+            lock (emuLock)
+            {
+                List<ushort> list = new List<ushort>(bpCount);
+                for (int i = 0; i < 65536; i++) if (execBreakpoints[i]) list.Add((ushort)i);
+                return list.ToArray();
+            }
+        }
+
+        public void AddWatchpoint(ushort addr)
+        {
+            lock (emuLock)
+            {
+                if (!writeWatchpoints[addr]) { writeWatchpoints[addr] = true; wpCount++; hasWatchpoints = true; }
+            }
+        }
+
+        public void RemoveWatchpoint(ushort addr)
+        {
+            lock (emuLock)
+            {
+                if (writeWatchpoints[addr]) { writeWatchpoints[addr] = false; wpCount--; hasWatchpoints = (wpCount > 0); }
+            }
+        }
+
+        public void ClearWatchpoints()
+        {
+            lock (emuLock)
+            {
+                Array.Clear(writeWatchpoints, 0, writeWatchpoints.Length);
+                wpCount = 0;
+                hasWatchpoints = false;
+            }
+        }
+
+        public ushort[] GetWatchpoints()
+        {
+            lock (emuLock)
+            {
+                List<ushort> list = new List<ushort>(wpCount);
+                for (int i = 0; i < 65536; i++) if (writeWatchpoints[i]) list.Add((ushort)i);
+                return list.ToArray();
+            }
+        }
+
+        public void ClearBreakForResume()
+        {
+            lock (emuLock)
+            {
+                BreakTriggered = false;
+                LastBreakReason = "";
+                skipNextBreakpoint = true;
+            }
+        }
+
+        public void StepInstruction()
+        {
+            lock (emuLock)
+            {
+                if (!RomLoaded) return;
+                SyncInput();
+                BreakTriggered = false;
+                LastBreakReason = "";
+                tempBreakpoint = -1;
+                skipNextBreakpoint = false;
+                int c = StepCpu();
+                totalCycles += c;
+                UpdateTimers(c);
+                UpdateSerial(c);
+                UpdatePpu(c);
+                Audio.Step(c, true);
+            }
+        }
+
+        // Si PC esta en CALL/RST posa breakpoint temporal i retorna true (cal reprendre); sino fa 1 pas i retorna false
+        public bool PrepareStepOver()
+        {
+            lock (emuLock)
+            {
+                if (!RomLoaded) return false;
+                byte op = PeekByteInternal(PC);
+                bool isCall = (op == 0xCD || op == 0xC4 || op == 0xCC || op == 0xD4 || op == 0xDC);
+                bool isRst = ((op & 0xC7) == 0xC7);
+                if (isCall || isRst)
+                {
+                    int len = isCall ? 3 : 1;
+                    tempBreakpoint = (ushort)(PC + len);
+                    BreakTriggered = false;
+                    LastBreakReason = "";
+                    skipNextBreakpoint = true;
+                    return true;
+                }
+
+                SyncInput();
+                BreakTriggered = false;
+                LastBreakReason = "";
+                tempBreakpoint = -1;
+                skipNextBreakpoint = false;
+                int c = StepCpu();
+                totalCycles += c;
+                UpdateTimers(c);
+                UpdateSerial(c);
+                UpdatePpu(c);
+                Audio.Step(c, true);
+                return false;
+            }
+        }
+
+        public void StepScanline()
+        {
+            lock (emuLock)
+            {
+                if (!RomLoaded) return;
+                SyncInput();
+                BreakTriggered = false;
+                LastBreakReason = "";
+                tempBreakpoint = -1;
+                byte startLy = ly;
+                int guard = 0;
+                while (ly == startLy && guard < 1000)
+                {
+                    int c = StepCpu();
+                    totalCycles += c;
+                    UpdateTimers(c);
+                    UpdateSerial(c);
+                    UpdatePpu(c);
+                    Audio.Step(c, true);
+                    guard += c;
+                }
+                CommitFrame();
+            }
+        }
+
+        public void StepSingleFrame()
+        {
+            lock (emuLock)
+            {
+                BreakTriggered = false;
+                LastBreakReason = "";
+                tempBreakpoint = -1;
+                skipNextBreakpoint = true;
+            }
+            RunFrame(true);
+        }
+
+        private byte PeekByteInternal(ushort addr)
+        {
+            if (addr < 0x4000)
+            {
+                int bank0 = (mbcType == 1 && mbcMode == 1) ? ((ramBank << 5) % romBanks) : 0;
+                int idx = bank0 * 0x4000 + addr;
+                return idx < rom.Length ? rom[idx] : (byte)0xFF;
+            }
+            if (addr < 0x8000)
+            {
+                int bank = (mbcType == 1) ? ((ramBank << 5) | romBank) : romBank;
+                bank = bank % romBanks;
+                int idx = bank * 0x4000 + (addr - 0x4000);
+                return idx < rom.Length ? rom[idx] : (byte)0xFF;
+            }
+            if (addr < 0xA000) return vram[addr - 0x8000];
+            if (addr < 0xC000)
+            {
+                if (ramBanks == 0) return 0xFF;
+                if (mbcType == 2) return (byte)(0xF0 | (eram[addr & 0x01FF] & 0x0F));
+                if (mbcType == 3 && ramBank >= 0x08) return 0x00;
+                int rb = (mbcType == 1 && mbcMode == 0) ? 0 : (ramBank % ramBanks);
+                return eram[rb * 0x2000 + (addr - 0xA000)];
+            }
+            if (addr < 0xE000) return wram[addr - 0xC000];
+            if (addr < 0xFE00) return wram[addr - 0xE000];
+            if (addr < 0xFEA0) return oam[addr - 0xFE00];
+            if (addr < 0xFF00) return 0xFF;
+            if (addr < 0xFF80)
+            {
+                if (addr == 0xFF00)
+                {
+                    byte res = (byte)(0xC0 | joySelect | 0x0F);
+                    if ((joySelect & 0x10) == 0) res &= (byte)(0xF0 | (joyDir & 0x0F));
+                    if ((joySelect & 0x20) == 0) res &= (byte)(0xF0 | (joyBtn & 0x0F));
+                    return res;
+                }
+                return ReadIO(addr);
+            }
+            if (addr < 0xFFFF) return hram[addr - 0xFF80];
+            return ie;
+        }
+
+        public byte PeekByte(ushort addr)
+        {
+            lock (emuLock) { return PeekByteInternal(addr); }
+        }
+
+        public bool PokeByte(ushort addr, byte val)
+        {
+            lock (emuLock)
+            {
+                if (addr < 0x8000) return false; // ROM nomes lectura
+                inPoke = true;
+                try
+                {
+                    if (addr < 0xA000) { vram[addr - 0x8000] = val; return true; }
+                    if (addr < 0xC000)
+                    {
+                        if (ramBanks == 0) return false;
+                        if (mbcType == 2) { eram[addr & 0x01FF] = (byte)(val & 0x0F); return true; }
+                        int rb = (mbcType == 1 && mbcMode == 0) ? 0 : (ramBank % ramBanks);
+                        eram[rb * 0x2000 + (addr - 0xA000)] = val;
+                        if (hasBattery) { ramDirty = true; lastRamWriteTick = Environment.TickCount; }
+                        return true;
+                    }
+                    if (addr < 0xE000) { wram[addr - 0xC000] = val; return true; }
+                    if (addr < 0xFE00) { wram[addr - 0xE000] = val; return true; }
+                    if (addr < 0xFEA0) { oam[addr - 0xFE00] = val; return true; }
+                    if (addr < 0xFF00) return false;
+                    if (addr < 0xFF80) { WriteIO(addr, val); return true; }
+                    if (addr < 0xFFFF) { hram[addr - 0xFF80] = val; return true; }
+                    ie = val;
+                    return true;
+                }
+                finally
+                {
+                    inPoke = false;
+                }
+            }
+        }
+
+        public string GetHexDump(ushort startAddr, int rows)
+        {
+            lock (emuLock)
+            {
+                StringBuilder sb = new StringBuilder(rows * 78);
+                int baseAddr = startAddr & 0xFFF0;
+                for (int r = 0; r < rows; r++)
+                {
+                    int rowAddr = baseAddr + r * 16;
+                    if (rowAddr > 0xFFFF) break;
+                    if (r > 0) sb.Append("\r\n");
+                    sb.AppendFormat("{0:X4}: ", rowAddr);
+
+                    char[] ascii = new char[16];
+                    for (int i = 0; i < 16; i++)
+                    {
+                        byte b = PeekByteInternal((ushort)(rowAddr + i));
+                        sb.AppendFormat("{0:X2} ", b);
+                        if (i == 7) sb.Append(' ');
+                        ascii[i] = (b >= 32 && b <= 126) ? (char)b : '.';
+                    }
+                    sb.Append(" |");
+                    sb.Append(ascii);
+                    sb.Append('|');
+                }
+                return sb.ToString();
+            }
+        }
+
+        public string DisassembleRange(ushort startAddr, int lines)
+        {
+            lock (emuLock)
+            {
+                StringBuilder sb = new StringBuilder(lines * 42);
+                int addr = startAddr;
+                for (int i = 0; i < lines; i++)
+                {
+                    if (addr > 0xFFFF) break;
+                    ushort a = (ushort)addr;
+                    int len;
+                    string mnem = DisassembleOneInternal(a, out len);
+
+                    string bStr;
+                    if (len == 1) bStr = string.Format("{0:X2}      ", PeekByteInternal(a));
+                    else if (len == 2) bStr = string.Format("{0:X2} {1:X2}   ", PeekByteInternal(a), PeekByteInternal((ushort)(a + 1)));
+                    else bStr = string.Format("{0:X2} {1:X2} {2:X2}", PeekByteInternal(a), PeekByteInternal((ushort)(a + 1)), PeekByteInternal((ushort)(a + 2)));
+
+                    char pcMark = (a == PC) ? '>' : ' ';
+                    char bpMark = execBreakpoints[a] ? '*' : ' ';
+                    if (i > 0) sb.Append("\r\n");
+                    sb.AppendFormat("{0}{1} {2:X4}: {3}  {4}", pcMark, bpMark, a, bStr, mnem);
+                    addr += len;
+                }
+                return sb.ToString();
+            }
+        }
+
+        private string DisassembleOneInternal(ushort addr, out int len)
+        {
+            byte op = PeekByteInternal(addr);
+            byte b1 = PeekByteInternal((ushort)(addr + 1));
+            byte b2 = PeekByteInternal((ushort)(addr + 2));
+            ushort w = (ushort)((b2 << 8) | b1);
+            len = 1;
+
+            if (op >= 0x40 && op <= 0x7F)
+            {
+                if (op == 0x76) return "HALT";
+                return string.Format("LD {0}, {1}", Reg8Names[(op >> 3) & 7], Reg8Names[op & 7]);
+            }
+            if (op >= 0x80 && op <= 0xBF)
+            {
+                return AluNames[(op >> 3) & 7] + Reg8Names[op & 7];
+            }
+
+            switch (op)
+            {
+                case 0x00: return "NOP";
+                case 0x01: len = 3; return string.Format("LD BC, ${0:X4}", w);
+                case 0x11: len = 3; return string.Format("LD DE, ${0:X4}", w);
+                case 0x21: len = 3; return string.Format("LD HL, ${0:X4}", w);
+                case 0x31: len = 3; return string.Format("LD SP, ${0:X4}", w);
+
+                case 0x02: return "LD (BC), A";
+                case 0x12: return "LD (DE), A";
+                case 0x22: return "LD (HL+), A";
+                case 0x32: return "LD (HL-), A";
+
+                case 0x0A: return "LD A, (BC)";
+                case 0x1A: return "LD A, (DE)";
+                case 0x2A: return "LD A, (HL+)";
+                case 0x3A: return "LD A, (HL-)";
+
+                case 0x03: return "INC BC"; case 0x13: return "INC DE"; case 0x23: return "INC HL"; case 0x33: return "INC SP";
+                case 0x0B: return "DEC BC"; case 0x1B: return "DEC DE"; case 0x2B: return "DEC HL"; case 0x3B: return "DEC SP";
+
+                case 0x04: case 0x0C: case 0x14: case 0x1C: case 0x24: case 0x2C: case 0x34: case 0x3C:
+                    return "INC " + Reg8Names[(op >> 3) & 7];
+                case 0x05: case 0x0D: case 0x15: case 0x1D: case 0x25: case 0x2D: case 0x35: case 0x3D:
+                    return "DEC " + Reg8Names[(op >> 3) & 7];
+                case 0x06: case 0x0E: case 0x16: case 0x1E: case 0x26: case 0x2E: case 0x36: case 0x3E:
+                    len = 2; return string.Format("LD {0}, ${1:X2}", Reg8Names[(op >> 3) & 7], b1);
+
+                case 0x07: return "RLCA"; case 0x0F: return "RRCA"; case 0x17: return "RLA"; case 0x1F: return "RRA";
+                case 0x08: len = 3; return string.Format("LD (${0:X4}), SP", w);
+                case 0x09: return "ADD HL, BC"; case 0x19: return "ADD HL, DE"; case 0x29: return "ADD HL, HL"; case 0x39: return "ADD HL, SP";
+                case 0x10: len = 2; return "STOP";
+
+                case 0x18: len = 2; return string.Format("JR ${0:X4}", (ushort)(addr + 2 + (sbyte)b1));
+                case 0x20: case 0x28: case 0x30: case 0x38:
+                    len = 2; return string.Format("JR {0}, ${1:X4}", CondNames[(op >> 3) & 3], (ushort)(addr + 2 + (sbyte)b1));
+
+                case 0x27: return "DAA"; case 0x2F: return "CPL"; case 0x37: return "SCF"; case 0x3F: return "CCF";
+
+                case 0xC0: case 0xC8: case 0xD0: case 0xD8: return "RET " + CondNames[(op >> 3) & 3];
+                case 0xC9: return "RET"; case 0xD9: return "RETI";
+
+                case 0xC1: return "POP BC"; case 0xD1: return "POP DE"; case 0xE1: return "POP HL"; case 0xF1: return "POP AF";
+                case 0xC5: return "PUSH BC"; case 0xD5: return "PUSH DE"; case 0xE5: return "PUSH HL"; case 0xF5: return "PUSH AF";
+
+                case 0xC2: case 0xCA: case 0xD2: case 0xDA:
+                    len = 3; return string.Format("JP {0}, ${1:X4}", CondNames[(op >> 3) & 3], w);
+                case 0xC3: len = 3; return string.Format("JP ${0:X4}", w);
+                case 0xE9: return "JP (HL)";
+
+                case 0xC4: case 0xCC: case 0xD4: case 0xDC:
+                    len = 3; return string.Format("CALL {0}, ${1:X4}", CondNames[(op >> 3) & 3], w);
+                case 0xCD: len = 3; return string.Format("CALL ${0:X4}", w);
+
+                case 0xC6: case 0xCE: case 0xD6: case 0xDE: case 0xE6: case 0xEE: case 0xF6: case 0xFE:
+                    len = 2; return string.Format("{0}${1:X2}", AluNames[(op >> 3) & 7], b1);
+
+                case 0xC7: case 0xCF: case 0xD7: case 0xDF: case 0xE7: case 0xEF: case 0xF7: case 0xFF:
+                    return string.Format("RST ${0:X2}", op & 0x38);
+
+                case 0xCB:
+                {
+                    len = 2;
+                    int r = b1 & 7;
+                    int bit = (b1 >> 3) & 7;
+                    int grp = (b1 >> 6) & 3;
+                    if (grp == 0) return string.Format("{0} {1}", CbRotNames[bit], Reg8Names[r]);
+                    if (grp == 1) return string.Format("BIT {0}, {1}", bit, Reg8Names[r]);
+                    if (grp == 2) return string.Format("RES {0}, {1}", bit, Reg8Names[r]);
+                    return string.Format("SET {0}, {1}", bit, Reg8Names[r]);
+                }
+
+                case 0xE0: len = 2; return string.Format("LDH ($FF{0:X2}), A", b1);
+                case 0xF0: len = 2; return string.Format("LDH A, ($FF{0:X2})", b1);
+                case 0xE2: return "LD ($FF00+C), A";
+                case 0xF2: return "LD A, ($FF00+C)";
+                case 0xEA: len = 3; return string.Format("LD (${0:X4}), A", w);
+                case 0xFA: len = 3; return string.Format("LD A, (${0:X4})", w);
+
+                case 0xE8: len = 2; return string.Format("ADD SP, {0}", (sbyte)b1);
+                case 0xF8: len = 2; return string.Format("LD HL, SP{0:+0;-0;+0}", (sbyte)b1);
+                case 0xF9: return "LD SP, HL";
+                case 0xF3: return "DI";
+                case 0xFB: return "EI";
+
+                default: return string.Format("DB ${0:X2}", op);
+            }
+        }
+
+        // ================= DEV FASE 1: VRAM / TILEMAP / SERIAL =================
 
         public PpuSnapshot GetPpuSnapshot()
         {
@@ -1354,11 +1840,7 @@ namespace GbDmgV6Dev
 
         public void ClearSerialLog()
         {
-            lock (serialLock)
-            {
-                serialLog.Clear();
-                serialTotalBytes = 0;
-            }
+            lock (serialLock) { serialLog.Clear(); serialTotalBytes = 0; }
         }
 
         // ================= ROM & SAVES =================
@@ -1510,7 +1992,6 @@ namespace GbDmgV6Dev
                     }
 
                     Audio.SaveState(w);
-
                     w.Write(serialSb); w.Write(serialSc); w.Write(serialTransferring); w.Write(serialCycles);
 
                     w.Flush();
@@ -1587,11 +2068,11 @@ namespace GbDmgV6Dev
                         serialSb = r.ReadByte(); serialSc = r.ReadByte();
                         serialTransferring = r.ReadBoolean(); serialCycles = r.ReadInt32();
                     }
-                    else
-                    {
-                        serialSb = 0; serialSc = 0; serialTransferring = false; serialCycles = 0;
-                    }
+                    else { serialSb = 0; serialSc = 0; serialTransferring = false; serialCycles = 0; }
 
+                    BreakTriggered = false;
+                    LastBreakReason = "";
+                    tempBreakpoint = -1;
                     if (hasBattery) { ramDirty = true; lastRamWriteTick = Environment.TickCount; }
                 }
             }
@@ -1604,6 +2085,11 @@ namespace GbDmgV6Dev
             A = 0x01; F = 0xB0; B = 0x00; C = 0x13; D = 0x00; E = 0xD8; H = 0x01; L = 0x4D;
             SP = 0xFFFE; PC = 0x0100;
             ime = false; eiPending = false; halted = false;
+            totalCycles = 0;
+            BreakTriggered = false;
+            LastBreakReason = "";
+            tempBreakpoint = -1;
+            skipNextBreakpoint = false;
 
             Array.Clear(vram, 0, vram.Length);
             Array.Clear(wram, 0, wram.Length);
@@ -1717,6 +2203,25 @@ namespace GbDmgV6Dev
             }
         }
 
+        private bool CheckPreExecBreak()
+        {
+            if (skipNextBreakpoint) { skipNextBreakpoint = false; return false; }
+            if (tempBreakpoint >= 0 && PC == tempBreakpoint)
+            {
+                tempBreakpoint = -1;
+                BreakTriggered = true;
+                LastBreakReason = string.Format("STEP OVER: PC=${0:X4}", PC);
+                return true;
+            }
+            if (hasBreakpoints && execBreakpoints[PC])
+            {
+                BreakTriggered = true;
+                LastBreakReason = string.Format("BREAKPOINT: PC=${0:X4}", PC);
+                return true;
+            }
+            return false;
+        }
+
         public void RunFrame(bool dropAudioIfFull)
         {
             lock (emuLock)
@@ -1725,17 +2230,21 @@ namespace GbDmgV6Dev
                 SyncInput();
                 vblankReached = false;
                 int cycles = 0;
+                bool debugCheck = hasBreakpoints || (tempBreakpoint >= 0);
 
                 if ((lcdc & 0x80) == 0)
                 {
                     while (cycles < 70224)
                     {
+                        if (debugCheck && CheckPreExecBreak()) { CommitFrame(); return; }
                         int c = StepCpu();
+                        totalCycles += c;
                         UpdateTimers(c);
                         UpdateSerial(c);
                         UpdatePpu(c);
                         Audio.Step(c, dropAudioIfFull);
                         cycles += c;
+                        if (BreakTriggered) { CommitFrame(); return; }
                         if (vblankReached) break;
                     }
                     if ((lcdc & 0x80) == 0)
@@ -1754,12 +2263,15 @@ namespace GbDmgV6Dev
                     lcdOffFrames = 0;
                     while (!vblankReached && cycles < 75000)
                     {
+                        if (debugCheck && CheckPreExecBreak()) { CommitFrame(); return; }
                         int c = StepCpu();
+                        totalCycles += c;
                         UpdateTimers(c);
                         UpdateSerial(c);
                         UpdatePpu(c);
                         Audio.Step(c, dropAudioIfFull);
                         cycles += c;
+                        if (BreakTriggered) { CommitFrame(); return; }
                     }
                 }
             }
@@ -1802,6 +2314,12 @@ namespace GbDmgV6Dev
 
         private void WriteByte(ushort addr, byte val)
         {
+            if (hasWatchpoints && !inPoke && writeWatchpoints[addr])
+            {
+                BreakTriggered = true;
+                LastBreakReason = string.Format("WATCH WRITE: ${0:X4} <- ${1:X2} (PC=${2:X4})", addr, val, currentOpPc);
+            }
+
             if (addr < 0x8000) { WriteMbc(addr, val); return; }
             if (addr < 0xA000) { vram[addr - 0x8000] = val; return; }
             if (addr < 0xC000)
@@ -2202,6 +2720,7 @@ namespace GbDmgV6Dev
 
         private int StepCpu()
         {
+            currentOpPc = PC;
             byte pending = (byte)(ie & ifReg & 0x1F);
             if (halted) { if (pending != 0) halted = false; else return 4; }
 
@@ -2407,7 +2926,6 @@ namespace GbDmgV6Dev
         }
     }
 
-    // Visor de 384 tiles (128x192 escalat 2x -> 256x384) amb seleccio per ratoli
     public class VramTilesCanvas : Panel
     {
         public readonly int[] Pixels = new int[128 * 192];
@@ -2466,14 +2984,13 @@ namespace GbDmgV6Dev
         }
     }
 
-    // Visor de Tilemap (256x256 escalat 2x -> 512x512) amb viewport SCX/SCY wrap-around
     public class TilemapCanvas : Panel
     {
         public readonly int[] Pixels = new int[256 * 256];
         private GCHandle handle;
         private Bitmap bmp;
         public bool ShowViewport = true;
-        public bool ShowGrid = false;
+        public bool ShowGrid = true;
         public byte Scx = 0;
         public byte Scy = 0;
         public int HoverTileX = -1;
@@ -2542,22 +3059,14 @@ namespace GbDmgV6Dev
         {
             int sy = y * 2;
             if (x0 < x1) g.DrawLine(pen, x0 * 2, sy, x1 * 2, sy);
-            else
-            {
-                g.DrawLine(pen, x0 * 2, sy, 512, sy);
-                g.DrawLine(pen, 0, sy, x1 * 2, sy);
-            }
+            else { g.DrawLine(pen, x0 * 2, sy, 512, sy); g.DrawLine(pen, 0, sy, x1 * 2, sy); }
         }
 
         private static void DrawWrappedVLine(Graphics g, Pen pen, int x, int y0, int y1)
         {
             int sx = x * 2;
             if (y0 < y1) g.DrawLine(pen, sx, y0 * 2, sx, y1 * 2);
-            else
-            {
-                g.DrawLine(pen, sx, y0 * 2, sx, 512);
-                g.DrawLine(pen, sx, 0, sx, y1 * 2);
-            }
+            else { g.DrawLine(pen, sx, y0 * 2, sx, 512); g.DrawLine(pen, sx, 0, sx, y1 * 2); }
         }
 
         protected override void Dispose(bool disposing)
@@ -2568,7 +3077,6 @@ namespace GbDmgV6Dev
         }
     }
 
-    // Oscil·loscopi de 4 canals + Wave RAM (32 mostres de 4 bits)
     public class ApuScopeCanvas : Panel
     {
         private readonly float[] ch1 = new float[Apu.ScopeSamples];
@@ -2645,8 +3153,7 @@ namespace GbDmgV6Dev
                 string.Format("Mode {0}-bit | Vol {1}/15", info.Ch4Width7 ? 7 : 15, info.Ch4Vol),
                 info.Ch4On, false);
 
-            Rectangle waveRect = new Rectangle(pad, pad * 2 + gridH, w - pad * 2, waveH);
-            DrawWaveRamBox(g, waveRect);
+            DrawWaveRamBox(g, new Rectangle(pad, pad * 2 + gridH, w - pad * 2, waveH));
         }
 
         private void DrawScopeBox(Graphics g, Rectangle rect, float[] data, Color traceColor, string title, string sub, bool active, bool allowTrigger)
@@ -2849,11 +3356,14 @@ namespace GbDmgV6Dev
                 if (isTurbo)
                 {
                     emu.Audio.SetRateSkew(1.0);
-                    emu.RunFrame(true);
-                    emu.RunFrame(true);
-                    emu.RunFrame(true);
-                    frames += 3;
+                    for (int k = 0; k < 3; k++)
+                    {
+                        emu.RunFrame(true);
+                        frames++;
+                        if (emu.BreakTriggered) { Paused = true; break; }
+                    }
                     RequestRepaint();
+                    if (Paused) continue;
                     if (VSync) NativeMethods.DwmFlush();
                     else Thread.Sleep(1);
                     nextFrameMs = sw.Elapsed.TotalMilliseconds;
@@ -2870,6 +3380,12 @@ namespace GbDmgV6Dev
                     emu.RunFrame(false);
                     frames++;
                     RequestRepaint();
+
+                    if (emu.BreakTriggered)
+                    {
+                        Paused = true;
+                        continue;
+                    }
 
                     nextFrameMs += FrameMs;
                     double now = sw.Elapsed.TotalMilliseconds;
@@ -2917,9 +3433,13 @@ namespace GbDmgV6Dev
 }
 
 # --- Inicialitzacio DPI i rellotge ---
-try { [GbDmgV6Dev.NativeMethods]::SetProcessDPIAware() | Out-Null } catch {}
+try { [GbDmgV7Dev.NativeMethods]::SetProcessDPIAware() | Out-Null } catch {}
 [System.Windows.Forms.Application]::EnableVisualStyles()
-[GbDmgV6Dev.NativeMethods]::timeBeginPeriod(1) | Out-Null
+[GbDmgV7Dev.NativeMethods]::timeBeginPeriod(1) | Out-Null
+
+# --- Directori de configuracio (compatible amb script .ps1 i executable ps2exe) ---
+$script:appDir = if ($PSScriptRoot) { $PSScriptRoot } else { [System.AppDomain]::CurrentDomain.BaseDirectory }
+$script:configPath = Join-Path $script:appDir "GameBoyDMG_config.json"
 
 # --- Paletes de color (RGB 24-bit positius) ---
 $script:palettes = @(
@@ -2930,18 +3450,20 @@ $script:palettes = @(
 )
 
 $script:initialRomPath = $RomPath
-$script:audio = New-Object GbDmgV6Dev.WaveOutPlayer
-$script:gamepad = New-Object GbDmgV6Dev.XInputReader
-$script:emu = New-Object GbDmgV6Dev.Emulator($script:audio)
-$script:canvas = New-Object GbDmgV6Dev.GbCanvas
-$script:runner = New-Object GbDmgV6Dev.EmulatorRunner($script:emu, $script:canvas, $script:audio, $script:gamepad)
+$script:audio = New-Object GbDmgV7Dev.WaveOutPlayer
+$script:gamepad = New-Object GbDmgV7Dev.XInputReader
+$script:emu = New-Object GbDmgV7Dev.Emulator($script:audio)
+$script:canvas = New-Object GbDmgV7Dev.GbCanvas
+$script:runner = New-Object GbDmgV7Dev.EmulatorRunner($script:emu, $script:canvas, $script:audio, $script:gamepad)
 $script:currentRomPath = ""
 $script:stateSlot = 1
+$script:paletteIndex = 0
 $script:baseStatusText = "Arrossega una ROM .gb o ves a Arxiu -> Obrir ROM"
 $script:toastUntil = [DateTime]::MinValue
 $script:isShuttingDown = $false
+$script:lastHandledBreakReason = ""
 
-# Referencies a les finestres Dev (creades sota demanda)
+# Referencies a finestres Dev (Fase 1 i Fase 2)
 $script:vramForm = $null
 $script:vramTilesCanvas = $null
 $script:tilemapCanvas = $null
@@ -2969,15 +3491,115 @@ $script:chkScopeCh2 = $null
 $script:chkScopeCh3 = $null
 $script:chkScopeCh4 = $null
 
+$script:cpuForm = $null
+$script:cpuDisasmBox = $null
+$script:cpuRegsBox = $null
+$script:cpuStackBox = $null
+$script:cpuBpList = $null
+$script:cpuAddrInput = $null
+$script:cpuDisasmAddrInput = $null
+$script:chkCpuFollowPc = $null
+$script:cpuBreakLbl = $null
+$script:btnCpuRunPause = $null
+$script:cpuDisasmBase = [uint16]0x0100
+
+$script:hexForm = $null
+$script:hexDumpBox = $null
+$script:hexAddrInput = $null
+$script:hexPokeAddrInput = $null
+$script:hexPokeValInput = $null
+$script:chkHexAuto = $null
+$script:hexStatusLbl = $null
+$script:hexBaseAddr = [uint16]0xC000
+
+# ==============================================================================
+# PERSISTENCIA DE CONFIGURACIO (JSON)
+# ==============================================================================
+
+function Save-UserConfig {
+    try {
+        $cfg = [ordered]@{
+            PaletteIndex = $script:paletteIndex
+            Volume       = [Math]::Round([double]$script:emu.Audio.UserVolume, 2)
+            Muted        = [bool]$script:emu.Audio.Muted
+            FrameBlend   = [bool]$script:runner.FrameBlend
+            IntegerScale = [bool]$script:canvas.IntegerScale
+            VSync        = [bool]$script:runner.VSync
+            SmoothFilter = [bool]$script:canvas.SmoothFilter
+            SwapAB       = [bool]$script:gamepad.SwapAB
+        }
+        $json = $cfg | ConvertTo-Json -Depth 2
+        [System.IO.File]::WriteAllText($script:configPath, $json, [System.Text.Encoding]::UTF8)
+    }
+    catch {}
+}
+
+function Load-UserConfig {
+    if (-not (Test-Path -LiteralPath $script:configPath)) { return }
+    try {
+        $raw = [System.IO.File]::ReadAllText($script:configPath, [System.Text.Encoding]::UTF8)
+        $cfg = $raw | ConvertFrom-Json
+        if ($null -eq $cfg) { return }
+
+        if ($null -ne $cfg.PaletteIndex) {
+            $idx = [int]$cfg.PaletteIndex
+            if ($idx -ge 0 -and $idx -lt $script:palettes.Count) {
+                $script:paletteIndex = $idx
+            }
+        }
+        if ($null -ne $cfg.Volume) {
+            $v = [Math]::Max(0.0, [Math]::Min(1.0, [double]$cfg.Volume))
+            $script:emu.Audio.UserVolume = [float]$v
+        }
+        if ($null -ne $cfg.Muted)        { $script:emu.Audio.Muted        = [bool]$cfg.Muted }
+        if ($null -ne $cfg.FrameBlend)   { $script:runner.FrameBlend      = [bool]$cfg.FrameBlend }
+        if ($null -ne $cfg.IntegerScale) { $script:canvas.IntegerScale    = [bool]$cfg.IntegerScale }
+        if ($null -ne $cfg.VSync)        { $script:runner.VSync           = [bool]$cfg.VSync }
+        if ($null -ne $cfg.SmoothFilter) { $script:canvas.SmoothFilter    = [bool]$cfg.SmoothFilter }
+        if ($null -ne $cfg.SwapAB)       { $script:gamepad.SwapAB         = [bool]$cfg.SwapAB }
+    }
+    catch {}
+}
+
 function Show-StatusToast([string]$text, [int]$seconds = 2) {
-    $script:statusLabel.Text = $text
+    if ($null -ne $script:statusLabel) { $script:statusLabel.Text = $text }
     $script:toastUntil = [DateTime]::Now.AddSeconds($seconds)
 }
 
-function Set-GbPalette([int]$index) {
+function Set-GbPalette([int]$index, [bool]$persist = $true) {
+    if ($index -lt 0 -or $index -ge $script:palettes.Count) { return }
+    $script:paletteIndex = $index
     $p = $script:palettes[$index].Colors
     $script:emu.SetPalette([int]$p[0], [int]$p[1], [int]$p[2], [int]$p[3])
+    if ($null -ne $script:paletteItems) {
+        for ($i = 0; $i -lt $script:paletteItems.Count; $i++) {
+            $script:paletteItems[$i].Checked = ($i -eq $index)
+        }
+    }
     $script:runner.ForceRepaint()
+    if ($persist) { Save-UserConfig }
+}
+
+function Parse-HexUInt16([string]$text, [ref]$result) {
+    if ([string]::IsNullOrWhiteSpace($text)) { return $false }
+    $clean = $text.Trim()
+    if ($clean.StartsWith("0x", [System.StringComparison]::OrdinalIgnoreCase)) { $clean = $clean.Substring(2) }
+    elseif ($clean.StartsWith("$")) { $clean = $clean.Substring(1) }
+    $v = [uint16]0
+    $ok = [uint16]::TryParse($clean, [System.Globalization.NumberStyles]::HexNumber, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$v)
+    if ($ok) { $result.Value = $v }
+    return $ok
+}
+
+function Parse-HexByte([string]$text, [ref]$result) {
+    if ([string]::IsNullOrWhiteSpace($text)) { return $false }
+    $clean = $text.Trim()
+    if ($clean.StartsWith("0x", [System.StringComparison]::OrdinalIgnoreCase)) { $clean = $clean.Substring(2) }
+    elseif ($clean.StartsWith("$")) { $clean = $clean.Substring(1) }
+    $v = [byte]0
+    $ok = [byte]::TryParse($clean, [System.Globalization.NumberStyles]::HexNumber, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$v)
+    if ($ok) { $result.Value = $v }
+    return $ok
 }
 
 function Save-BatteryRam([bool]$onlyIfDirty = $false) {
@@ -3022,6 +3644,8 @@ function Load-CurrentState {
         $bytes = [System.IO.File]::ReadAllBytes($path)
         $script:emu.LoadState($bytes)
         $script:runner.ForceRepaint()
+        Update-CpuDebuggerView
+        Update-HexViewer
         Show-StatusToast "Save State carregat del Slot $($script:stateSlot)" 2
     }
     catch {
@@ -3039,6 +3663,18 @@ function Select-StateSlot([int]$slot) {
     Show-StatusToast "Slot de Save State: $slot ($exists)" 2
 }
 
+function Toggle-PauseExecution {
+    if ($script:runner.Paused) {
+        $script:emu.ClearBreakForResume()
+        $script:lastHandledBreakReason = ""
+        $script:runner.Paused = $false
+    }
+    else {
+        $script:runner.Paused = $true
+    }
+    Update-CpuDebuggerView
+}
+
 function Load-GbRom([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) { return }
     Save-BatteryRam $false
@@ -3047,6 +3683,7 @@ function Load-GbRom([string]$path) {
         $script:emu.LoadRom($bytes)
         $script:currentRomPath = $path
         $script:lastSerialBytes = -1
+        $script:lastHandledBreakReason = ""
         $savPath = [System.IO.Path]::ChangeExtension($path, ".sav")
         $savMsg = ""
         if ($script:emu.HasBattery -and (Test-Path -LiteralPath $savPath)) {
@@ -3058,13 +3695,14 @@ function Load-GbRom([string]$path) {
         $script:baseStatusText = "$($script:emu.RomTitle) [$($script:emu.MbcName)]"
         if ($savMsg) { Show-StatusToast "$($script:baseStatusText)$savMsg" 3 }
         else { $script:statusLabel.Text = $script:baseStatusText }
+        Update-CpuDebuggerView
+        Update-HexViewer
     }
     catch {
         [System.Windows.Forms.MessageBox]::Show("Error carregant la ROM:`n$($_.Exception.Message)", "Error", "OK", "Error") | Out-Null
     }
 }
 
-# --- Sincronitzacio de capes PPU i canals APU entre menu principal i finestres Dev ---
 function Sync-PpuLayerChecks {
     $script:miLayerBg.Checked = $script:emu.LayerBg
     $script:miLayerWin.Checked = $script:emu.LayerWin
@@ -3086,7 +3724,123 @@ function Sync-ApuChannelChecks {
 }
 
 # ==============================================================================
-# FINESTRES DEV (FASE 1) - Tots els callbacks usen $s i $script:*
+# FUNCIONS D'ACTUALITZACIO DEPURADOR CPU & HEX (FASE 2)
+# ==============================================================================
+
+function Refresh-BreakpointList {
+    if ($null -eq $script:cpuBpList -or $script:cpuBpList.IsDisposed) { return }
+    $script:cpuBpList.BeginUpdate()
+    $script:cpuBpList.Items.Clear()
+    foreach ($a in $script:emu.GetBreakpoints()) {
+        [void]$script:cpuBpList.Items.Add(('BP ${0:X4}' -f $a))
+    }
+    foreach ($a in $script:emu.GetWatchpoints()) {
+        [void]$script:cpuBpList.Items.Add(('WP ${0:X4}' -f $a))
+    }
+    $script:cpuBpList.EndUpdate()
+}
+
+function Update-CpuDebuggerView {
+    if ($null -eq $script:cpuForm -or $script:cpuForm.IsDisposed -or -not $script:cpuForm.Visible) { return }
+    $s = $script:emu.GetCpuSnapshot()
+
+    $fz = if (($s.F -band 0x80) -ne 0) { "Z" } else { "-" }
+    $fn = if (($s.F -band 0x40) -ne 0) { "N" } else { "-" }
+    $fh = if (($s.F -band 0x20) -ne 0) { "H" } else { "-" }
+    $fc = if (($s.F -band 0x10) -ne 0) { "C" } else { "-" }
+    $imeStr = if ($s.Ime) { "ON" } else { "OFF" }
+    $hltStr = if ($s.Halted) { "YES" } else { "no" }
+
+    $script:cpuRegsBox.Text = (
+        "AF: `${0:X2}{1:X2}   BC: `${2:X2}{3:X2}`r`n" +
+        "DE: `${4:X2}{5:X2}   HL: `${6:X2}{7:X2}`r`n" +
+        "SP: `${8:X4}   PC: `${9:X4}`r`n" +
+        "Flags: [{10}{11}{12}{13}]  IME:{14}  HALT:{15}`r`n" +
+        "IE:`${16:X2} IF:`${17:X2}  LY:{18,3} Mode:{19}`r`n" +
+        "ROM Bank:{20,3} RAM Bank:{21,2}`r`n" +
+        "Cicles: {22}"
+    ) -f $s.A, $s.F, $s.B, $s.C, $s.D, $s.E, $s.H, $s.L, $s.SP, $s.PC, $fz, $fn, $fh, $fc, $imeStr, $hltStr, $s.Ie, $s.IfReg, $s.Ly, $s.PpuMode, $s.RomBank, $s.RamBank, $s.TotalCycles
+
+    $script:cpuStackBox.Text = $script:emu.GetStackPreview(6)
+
+    if ($script:chkCpuFollowPc.Checked) {
+        $script:cpuDisasmBase = $s.PC
+        $script:cpuDisasmAddrInput.Text = ('{0:X4}' -f $s.PC)
+    }
+    $script:cpuDisasmBox.Text = $script:emu.DisassembleRange($script:cpuDisasmBase, 36)
+
+    $script:btnCpuRunPause.Text = if ($script:runner.Paused) { "Run (F5)" } else { "Pausa (F5)" }
+    if ($script:emu.LastBreakReason) {
+        $script:cpuBreakLbl.Text = $script:emu.LastBreakReason
+        $script:cpuBreakLbl.ForeColor = [System.Drawing.Color]::FromArgb(255, 110, 110)
+    }
+    elseif ($script:runner.Paused) {
+        $script:cpuBreakLbl.Text = "Estat: PAUSAT"
+        $script:cpuBreakLbl.ForeColor = [System.Drawing.Color]::Khaki
+    }
+    else {
+        $script:cpuBreakLbl.Text = "Estat: EN EXECUCIO"
+        $script:cpuBreakLbl.ForeColor = [System.Drawing.Color]::FromArgb(136, 224, 128)
+    }
+}
+
+function Invoke-CpuStepInto {
+    if (-not $script:emu.RomLoaded) { return }
+    $script:runner.Paused = $true
+    $script:emu.StepInstruction()
+    $script:runner.ForceRepaint()
+    Update-CpuDebuggerView
+    Update-HexViewer
+}
+
+function Invoke-CpuStepOver {
+    if (-not $script:emu.RomLoaded) { return }
+    $script:runner.Paused = $true
+    $needsRun = $script:emu.PrepareStepOver()
+    if ($needsRun) {
+        $script:lastHandledBreakReason = ""
+        $script:runner.Paused = $false
+    }
+    else {
+        $script:runner.ForceRepaint()
+    }
+    Update-CpuDebuggerView
+    Update-HexViewer
+}
+
+function Invoke-CpuStepScanline {
+    if (-not $script:emu.RomLoaded) { return }
+    $script:runner.Paused = $true
+    $script:emu.StepScanline()
+    $script:runner.ForceRepaint()
+    Update-CpuDebuggerView
+    Update-HexViewer
+}
+
+function Invoke-CpuStepFrame {
+    if (-not $script:emu.RomLoaded) { return }
+    $script:runner.Paused = $true
+    $script:emu.StepSingleFrame()
+    $script:runner.ForceRepaint()
+    Update-CpuDebuggerView
+    Update-HexViewer
+}
+
+function Update-HexViewer {
+    if ($null -eq $script:hexForm -or $script:hexForm.IsDisposed -or -not $script:hexForm.Visible) { return }
+    $script:hexDumpBox.Text = $script:emu.GetHexDump($script:hexBaseAddr, 16)
+}
+
+function Set-HexBaseAddress([uint16]$addr) {
+    $script:hexBaseAddr = [uint16]($addr -band 0xFFF0)
+    if ($null -ne $script:hexAddrInput -and -not $script:hexAddrInput.IsDisposed) {
+        $script:hexAddrInput.Text = ('{0:X4}' -f $script:hexBaseAddr)
+    }
+    Update-HexViewer
+}
+
+# ==============================================================================
+# FINESTRES DEV (FASE 1 + FASE 2) - Tots els callbacks usen $s i $script:*
 # ==============================================================================
 
 function Show-VramViewer {
@@ -3105,141 +3859,54 @@ function Show-VramViewer {
         $vf.BackColor = $bgDark
         $vf.ForeColor = $fgLight
 
-        # Barra superior: Capes i selectors
         $topPanel = New-Object System.Windows.Forms.Panel
         $topPanel.Location = New-Object System.Drawing.Point(10, 8)
         $topPanel.Size = New-Object System.Drawing.Size(788, 64)
         $topPanel.BackColor = [System.Drawing.Color]::FromArgb(32, 35, 43)
 
-        $lblLayers = New-Object System.Windows.Forms.Label
-        $lblLayers.Text = "Capes PPU:"
-        $lblLayers.Location = New-Object System.Drawing.Point(8, 10)
-        $lblLayers.AutoSize = $true
+        $lblLayers = New-Object System.Windows.Forms.Label; $lblLayers.Text = "Capes PPU:"; $lblLayers.Location = New-Object System.Drawing.Point(8, 10); $lblLayers.AutoSize = $true
+        $chkBg  = New-Object System.Windows.Forms.CheckBox; $chkBg.Text  = "Background";    $chkBg.Location  = New-Object System.Drawing.Point(86, 8);  $chkBg.AutoSize  = $true; $chkBg.Checked  = $script:emu.LayerBg
+        $chkWin = New-Object System.Windows.Forms.CheckBox; $chkWin.Text = "Window";        $chkWin.Location = New-Object System.Drawing.Point(180, 8); $chkWin.AutoSize = $true; $chkWin.Checked = $script:emu.LayerWin
+        $chkObj = New-Object System.Windows.Forms.CheckBox; $chkObj.Text = "Sprites (OBJ)"; $chkObj.Location = New-Object System.Drawing.Point(254, 8); $chkObj.AutoSize = $true; $chkObj.Checked = $script:emu.LayerObj
+        $chkBgp = New-Object System.Windows.Forms.CheckBox; $chkBgp.Text = "Paleta BGP a Tiles"; $chkBgp.Location = New-Object System.Drawing.Point(368, 8); $chkBgp.AutoSize = $true; $chkBgp.Checked = $false
+        $chkVp  = New-Object System.Windows.Forms.CheckBox; $chkVp.Text  = "Viewport SCX/SCY";   $chkVp.Location  = New-Object System.Drawing.Point(515, 8); $chkVp.AutoSize  = $true; $chkVp.Checked  = $true
+        $chkGrid = New-Object System.Windows.Forms.CheckBox; $chkGrid.Text = "Graella";          $chkGrid.Location = New-Object System.Drawing.Point(665, 8); $chkGrid.AutoSize = $true; $chkGrid.Checked = $true
 
-        $chkBg = New-Object System.Windows.Forms.CheckBox
-        $chkBg.Text = "Background"
-        $chkBg.Location = New-Object System.Drawing.Point(86, 8)
-        $chkBg.AutoSize = $true
-        $chkBg.Checked = $script:emu.LayerBg
         $chkBg.Add_Click({ param($s, $e) $script:emu.LayerBg = $s.Checked; Sync-PpuLayerChecks })
-
-        $chkWin = New-Object System.Windows.Forms.CheckBox
-        $chkWin.Text = "Window"
-        $chkWin.Location = New-Object System.Drawing.Point(180, 8)
-        $chkWin.AutoSize = $true
-        $chkWin.Checked = $script:emu.LayerWin
         $chkWin.Add_Click({ param($s, $e) $script:emu.LayerWin = $s.Checked; Sync-PpuLayerChecks })
-
-        $chkObj = New-Object System.Windows.Forms.CheckBox
-        $chkObj.Text = "Sprites (OBJ)"
-        $chkObj.Location = New-Object System.Drawing.Point(254, 8)
-        $chkObj.AutoSize = $true
-        $chkObj.Checked = $script:emu.LayerObj
         $chkObj.Add_Click({ param($s, $e) $script:emu.LayerObj = $s.Checked; Sync-PpuLayerChecks })
 
-        $chkBgp = New-Object System.Windows.Forms.CheckBox
-        $chkBgp.Text = "Paleta BGP a Tiles"
-        $chkBgp.Location = New-Object System.Drawing.Point(368, 8)
-        $chkBgp.AutoSize = $true
-        $chkBgp.Checked = $false
+        $lblMap = New-Object System.Windows.Forms.Label; $lblMap.Text = "Tilemap:"; $lblMap.Location = New-Object System.Drawing.Point(8, 37); $lblMap.AutoSize = $true
+        $cmbMap = New-Object System.Windows.Forms.ComboBox; $cmbMap.DropDownStyle = "DropDownList"; $cmbMap.Location = New-Object System.Drawing.Point(68, 34); $cmbMap.Size = New-Object System.Drawing.Size(130, 24)
+        $cmbMap.Items.AddRange(@("Auto (BG LCDC)", "Mapa 0x9800", "Mapa 0x9C00")); $cmbMap.SelectedIndex = 0
 
-        $chkVp = New-Object System.Windows.Forms.CheckBox
-        $chkVp.Text = "Viewport SCX/SCY"
-        $chkVp.Location = New-Object System.Drawing.Point(515, 8)
-        $chkVp.AutoSize = $true
-        $chkVp.Checked = $true
-
-        $chkGrid = New-Object System.Windows.Forms.CheckBox
-        $chkGrid.Text = "Graella"
-        $chkGrid.Location = New-Object System.Drawing.Point(665, 8)
-        $chkGrid.AutoSize = $true
-        $chkGrid.Checked = $true
-
-        $lblMap = New-Object System.Windows.Forms.Label
-        $lblMap.Text = "Tilemap:"
-        $lblMap.Location = New-Object System.Drawing.Point(8, 37)
-        $lblMap.AutoSize = $true
-
-        $cmbMap = New-Object System.Windows.Forms.ComboBox
-        $cmbMap.DropDownStyle = "DropDownList"
-        $cmbMap.Location = New-Object System.Drawing.Point(68, 34)
-        $cmbMap.Size = New-Object System.Drawing.Size(130, 24)
-        $cmbMap.Items.AddRange(@("Auto (BG LCDC)", "Mapa 0x9800", "Mapa 0x9C00"))
-        $cmbMap.SelectedIndex = 0
-
-        $lblAddr = New-Object System.Windows.Forms.Label
-        $lblAddr.Text = "Dades Tiles:"
-        $lblAddr.Location = New-Object System.Drawing.Point(210, 37)
-        $lblAddr.AutoSize = $true
-
-        $cmbAddr = New-Object System.Windows.Forms.ComboBox
-        $cmbAddr.DropDownStyle = "DropDownList"
-        $cmbAddr.Location = New-Object System.Drawing.Point(295, 34)
-        $cmbAddr.Size = New-Object System.Drawing.Size(150, 24)
-        $cmbAddr.Items.AddRange(@("Auto (LCDC bit 4)", "0x8000 (Unsigned)", "0x8800 (Signed)"))
-        $cmbAddr.SelectedIndex = 0
+        $lblAddr = New-Object System.Windows.Forms.Label; $lblAddr.Text = "Dades Tiles:"; $lblAddr.Location = New-Object System.Drawing.Point(210, 37); $lblAddr.AutoSize = $true
+        $cmbAddr = New-Object System.Windows.Forms.ComboBox; $cmbAddr.DropDownStyle = "DropDownList"; $cmbAddr.Location = New-Object System.Drawing.Point(295, 34); $cmbAddr.Size = New-Object System.Drawing.Size(150, 24)
+        $cmbAddr.Items.AddRange(@("Auto (LCDC bit 4)", "0x8000 (Unsigned)", "0x8800 (Signed)")); $cmbAddr.SelectedIndex = 0
 
         $topPanel.Controls.AddRange(@($lblLayers, $chkBg, $chkWin, $chkObj, $chkBgp, $chkVp, $chkGrid, $lblMap, $cmbMap, $lblAddr, $cmbAddr))
 
-        # Titols dels panells
-        $lblTilesTitle = New-Object System.Windows.Forms.Label
-        $lblTilesTitle.Text = "VRAM Tiles (0x8000-0x97FF · 384 tiles 2x)"
-        $lblTilesTitle.Location = New-Object System.Drawing.Point(10, 78)
-        $lblTilesTitle.AutoSize = $true
-        $lblTilesTitle.ForeColor = [System.Drawing.Color]::FromArgb(136, 192, 112)
+        $lblTilesTitle = New-Object System.Windows.Forms.Label; $lblTilesTitle.Text = "VRAM Tiles (0x8000-0x97FF · 384 tiles 2x)"; $lblTilesTitle.Location = New-Object System.Drawing.Point(10, 78); $lblTilesTitle.AutoSize = $true; $lblTilesTitle.ForeColor = [System.Drawing.Color]::FromArgb(136, 192, 112)
+        $lblMapTitle   = New-Object System.Windows.Forms.Label; $lblMapTitle.Text   = "Tilemap 256x256 (2x · vermell = pantalla 160x144)"; $lblMapTitle.Location = New-Object System.Drawing.Point(284, 78); $lblMapTitle.AutoSize = $true; $lblMapTitle.ForeColor = [System.Drawing.Color]::FromArgb(136, 192, 112)
 
-        $lblMapTitle = New-Object System.Windows.Forms.Label
-        $lblMapTitle.Text = "Tilemap 256x256 (2x · vermell = pantalla 160x144)"
-        $lblMapTitle.Location = New-Object System.Drawing.Point(284, 78)
-        $lblMapTitle.AutoSize = $true
-        $lblMapTitle.ForeColor = [System.Drawing.Color]::FromArgb(136, 192, 112)
+        $tilesC = New-Object GbDmgV7Dev.VramTilesCanvas; $tilesC.Location = New-Object System.Drawing.Point(10, 98); $tilesC.ShowGrid = $chkGrid.Checked
+        $mapC   = New-Object GbDmgV7Dev.TilemapCanvas;   $mapC.Location   = New-Object System.Drawing.Point(284, 98); $mapC.ShowViewport = $chkVp.Checked; $mapC.ShowGrid = $chkGrid.Checked
 
-        # Canvases C# natius
-        $tilesC = New-Object GbDmgV6Dev.VramTilesCanvas
-        $tilesC.Location = New-Object System.Drawing.Point(10, 98)
-        $tilesC.ShowGrid = $chkGrid.Checked
-
-        $mapC = New-Object GbDmgV6Dev.TilemapCanvas
-        $mapC.Location = New-Object System.Drawing.Point(284, 98)
-        $mapC.ShowViewport = $chkVp.Checked
-        $mapC.ShowGrid = $chkGrid.Checked
-
-        # Registres PPU sota el visor de tiles
         $regLbl = New-Object System.Windows.Forms.Label
-        $regLbl.Location = New-Object System.Drawing.Point(10, 490)
-        $regLbl.Size = New-Object System.Drawing.Size(262, 116)
-        $regLbl.Font = $monoFont
-        $regLbl.ForeColor = [System.Drawing.Color]::FromArgb(200, 215, 225)
-        $regLbl.BackColor = [System.Drawing.Color]::FromArgb(30, 33, 40)
-        $regLbl.Padding = New-Object System.Windows.Forms.Padding(6)
-        $regLbl.Text = "Registres PPU..."
+        $regLbl.Location = New-Object System.Drawing.Point(10, 490); $regLbl.Size = New-Object System.Drawing.Size(262, 116)
+        $regLbl.Font = $monoFont; $regLbl.ForeColor = [System.Drawing.Color]::FromArgb(200, 215, 225)
+        $regLbl.BackColor = [System.Drawing.Color]::FromArgb(30, 33, 40); $regLbl.Padding = New-Object System.Windows.Forms.Padding(6); $regLbl.Text = "Registres PPU..."
 
-        # Barra inferior d'inspeccio en passar el ratoli
         $hoverLbl = New-Object System.Windows.Forms.Label
-        $hoverLbl.Location = New-Object System.Drawing.Point(10, 612)
-        $hoverLbl.Size = New-Object System.Drawing.Size(788, 20)
-        $hoverLbl.Font = $monoFont
-        $hoverLbl.ForeColor = [System.Drawing.Color]::Cyan
-        $hoverLbl.Text = "Passa el ratoli sobre un tile o el tilemap per inspeccionar adreces."
+        $hoverLbl.Location = New-Object System.Drawing.Point(10, 612); $hoverLbl.Size = New-Object System.Drawing.Size(788, 20)
+        $hoverLbl.Font = $monoFont; $hoverLbl.ForeColor = [System.Drawing.Color]::Cyan; $hoverLbl.Text = "Passa el ratoli sobre un tile o el tilemap per inspeccionar adreces."
 
-        # Desa referencies a ambit $script: abans de connectar els esdeveniments
-        $script:vramForm = $vf
-        $script:vramTilesCanvas = $tilesC
-        $script:tilemapCanvas = $mapC
-        $script:vramRegLabel = $regLbl
-        $script:vramHoverLabel = $hoverLbl
-        $script:chkVramBgp = $chkBgp
-        $script:cmbMapSel = $cmbMap
-        $script:cmbAddrSel = $cmbAddr
-        $script:chkDevBg = $chkBg
-        $script:chkDevWin = $chkWin
-        $script:chkDevObj = $chkObj
+        $script:vramForm = $vf; $script:vramTilesCanvas = $tilesC; $script:tilemapCanvas = $mapC
+        $script:vramRegLabel = $regLbl; $script:vramHoverLabel = $hoverLbl; $script:chkVramBgp = $chkBgp
+        $script:cmbMapSel = $cmbMap; $script:cmbAddrSel = $cmbAddr
+        $script:chkDevBg = $chkBg; $script:chkDevWin = $chkWin; $script:chkDevObj = $chkObj
 
-        $chkVp.Add_CheckedChanged({
-            param($s, $e)
-            $script:tilemapCanvas.ShowViewport = $s.Checked
-            $script:tilemapCanvas.Invalidate()
-        })
+        $chkVp.Add_CheckedChanged({ param($s, $e) $script:tilemapCanvas.ShowViewport = $s.Checked; $script:tilemapCanvas.Invalidate() })
         $chkGrid.Add_CheckedChanged({
             param($s, $e)
             $script:vramTilesCanvas.ShowGrid = $s.Checked; $script:vramTilesCanvas.Invalidate()
@@ -3248,14 +3915,11 @@ function Show-VramViewer {
 
         $tilesC.Add_MouseMove({
             param($s, $e)
-            $tx = [int]([Math]::Floor($e.X / 16))
-            $ty = [int]([Math]::Floor($e.Y / 16))
+            $tx = [int]([Math]::Floor($e.X / 16)); $ty = [int]([Math]::Floor($e.Y / 16))
             if ($tx -ge 0 -and $tx -lt 16 -and $ty -ge 0 -and $ty -lt 24) {
                 $s.HoverTileX = $tx; $s.HoverTileY = $ty
-                $idx = $ty * 16 + $tx
-                $addr = 0x8000 + ($idx * 16)
-                $blk = [int]([Math]::Floor($idx / 128))
-                $idInBlk = $idx % 128
+                $idx = $ty * 16 + $tx; $addr = 0x8000 + ($idx * 16)
+                $blk = [int]([Math]::Floor($idx / 128)); $idInBlk = $idx % 128
                 $script:vramHoverLabel.Text = ('VRAM Tile #{0:D3} (Bloc {1} ID=${2:X2})  Adreca=${3:X4}..${4:X4}' -f $idx, $blk, $idInBlk, $addr, ($addr + 15))
                 $s.Invalidate()
             }
@@ -3264,8 +3928,7 @@ function Show-VramViewer {
 
         $mapC.Add_MouseMove({
             param($s, $e)
-            $tx = [int]([Math]::Floor($e.X / 16))
-            $ty = [int]([Math]::Floor($e.Y / 16))
+            $tx = [int]([Math]::Floor($e.X / 16)); $ty = [int]([Math]::Floor($e.Y / 16))
             if ($tx -ge 0 -and $tx -lt 32 -and $ty -ge 0 -and $ty -lt 32) {
                 $s.HoverTileX = $tx; $s.HoverTileY = $ty
                 $script:vramHoverLabel.Text = $script:emu.GetTilemapHoverInfo($tx, $ty, $script:cmbMapSel.SelectedIndex, $script:cmbAddrSel.SelectedIndex)
@@ -3275,14 +3938,7 @@ function Show-VramViewer {
         $mapC.Add_MouseLeave({ param($s, $e) $s.HoverTileX = -1; $s.HoverTileY = -1; $s.Invalidate() })
 
         $vf.Controls.AddRange(@($topPanel, $lblTilesTitle, $lblMapTitle, $tilesC, $mapC, $regLbl, $hoverLbl))
-
-        $vf.Add_FormClosing({
-            param($s, $e)
-            if (-not $script:isShuttingDown) {
-                $e.Cancel = $true
-                $s.Hide()
-            }
-        })
+        $vf.Add_FormClosing({ param($s, $e) if (-not $script:isShuttingDown) { $e.Cancel = $true; $s.Hide() } })
     }
 
     Sync-PpuLayerChecks
@@ -3292,91 +3948,37 @@ function Show-VramViewer {
 
 function Show-SerialConsole {
     if ($null -eq $script:serialForm -or $script:serialForm.IsDisposed) {
-        $bgDark = [System.Drawing.Color]::FromArgb(20, 22, 27)
         $sf = New-Object System.Windows.Forms.Form
         $sf.Text = "Dev - Consola Port Serie (0xFF01 SB / 0xFF02 SC)"
         $sf.ClientSize = New-Object System.Drawing.Size(540, 380)
         $sf.MinimumSize = New-Object System.Drawing.Size(420, 240)
         $sf.StartPosition = "Manual"
         $sf.Location = New-Object System.Drawing.Point(([Math]::Max(20, $script:form.Left + 40)), ([Math]::Max(20, $script:form.Top + 60)))
-        $sf.BackColor = $bgDark
+        $sf.BackColor = [System.Drawing.Color]::FromArgb(20, 22, 27)
         $sf.ForeColor = [System.Drawing.Color]::Gainsboro
 
-        $topBar = New-Object System.Windows.Forms.Panel
-        $topBar.Dock = "Top"
-        $topBar.Height = 36
-        $topBar.BackColor = [System.Drawing.Color]::FromArgb(32, 35, 43)
-
-        $chkHex = New-Object System.Windows.Forms.CheckBox
-        $chkHex.Text = "Mode HEX"
-        $chkHex.Location = New-Object System.Drawing.Point(10, 8)
-        $chkHex.AutoSize = $true
-
-        $chkAuto = New-Object System.Windows.Forms.CheckBox
-        $chkAuto.Text = "Auto-scroll"
-        $chkAuto.Location = New-Object System.Drawing.Point(105, 8)
-        $chkAuto.AutoSize = $true
-        $chkAuto.Checked = $true
-
-        $btnCopy = New-Object System.Windows.Forms.Button
-        $btnCopy.Text = "Copiar"
-        $btnCopy.Location = New-Object System.Drawing.Point(210, 5)
-        $btnCopy.Size = New-Object System.Drawing.Size(70, 25)
-        $btnCopy.FlatStyle = "Flat"
-
-        $btnClear = New-Object System.Windows.Forms.Button
-        $btnClear.Text = "Netejar"
-        $btnClear.Location = New-Object System.Drawing.Point(288, 5)
-        $btnClear.Size = New-Object System.Drawing.Size(72, 25)
-        $btnClear.FlatStyle = "Flat"
-
-        $lblInfo = New-Object System.Windows.Forms.Label
-        $lblInfo.Text = "0 bytes"
-        $lblInfo.Location = New-Object System.Drawing.Point(372, 10)
-        $lblInfo.AutoSize = $true
-        $lblInfo.ForeColor = [System.Drawing.Color]::FromArgb(150, 165, 180)
-
+        $topBar = New-Object System.Windows.Forms.Panel; $topBar.Dock = "Top"; $topBar.Height = 36; $topBar.BackColor = [System.Drawing.Color]::FromArgb(32, 35, 43)
+        $chkHex = New-Object System.Windows.Forms.CheckBox; $chkHex.Text = "Mode HEX"; $chkHex.Location = New-Object System.Drawing.Point(10, 8); $chkHex.AutoSize = $true
+        $chkAuto = New-Object System.Windows.Forms.CheckBox; $chkAuto.Text = "Auto-scroll"; $chkAuto.Location = New-Object System.Drawing.Point(105, 8); $chkAuto.AutoSize = $true; $chkAuto.Checked = $true
+        $btnCopy = New-Object System.Windows.Forms.Button; $btnCopy.Text = "Copiar"; $btnCopy.Location = New-Object System.Drawing.Point(210, 5); $btnCopy.Size = New-Object System.Drawing.Size(70, 25); $btnCopy.FlatStyle = "Flat"
+        $btnClear = New-Object System.Windows.Forms.Button; $btnClear.Text = "Netejar"; $btnClear.Location = New-Object System.Drawing.Point(288, 5); $btnClear.Size = New-Object System.Drawing.Size(72, 25); $btnClear.FlatStyle = "Flat"
+        $lblInfo = New-Object System.Windows.Forms.Label; $lblInfo.Text = "0 bytes"; $lblInfo.Location = New-Object System.Drawing.Point(372, 10); $lblInfo.AutoSize = $true; $lblInfo.ForeColor = [System.Drawing.Color]::FromArgb(150, 165, 180)
         $topBar.Controls.AddRange(@($chkHex, $chkAuto, $btnCopy, $btnClear, $lblInfo))
 
         $tb = New-Object System.Windows.Forms.TextBox
-        $tb.Dock = "Fill"
-        $tb.Multiline = $true
-        $tb.ReadOnly = $true
-        $tb.ScrollBars = "Both"
-        $tb.WordWrap = $false
+        $tb.Dock = "Fill"; $tb.Multiline = $true; $tb.ReadOnly = $true; $tb.ScrollBars = "Both"; $tb.WordWrap = $false
         $tb.Font = New-Object System.Drawing.Font("Consolas", 10)
-        $tb.BackColor = [System.Drawing.Color]::FromArgb(14, 16, 20)
-        $tb.ForeColor = [System.Drawing.Color]::FromArgb(136, 224, 128)
-        $tb.BorderStyle = "None"
+        $tb.BackColor = [System.Drawing.Color]::FromArgb(14, 16, 20); $tb.ForeColor = [System.Drawing.Color]::FromArgb(136, 224, 128); $tb.BorderStyle = "None"
 
-        $script:serialForm = $sf
-        $script:serialBox = $tb
-        $script:serialInfoLabel = $lblInfo
-        $script:chkSerialHex = $chkHex
-        $script:chkSerialAutoScroll = $chkAuto
+        $script:serialForm = $sf; $script:serialBox = $tb; $script:serialInfoLabel = $lblInfo
+        $script:chkSerialHex = $chkHex; $script:chkSerialAutoScroll = $chkAuto
 
-        $btnCopy.Add_Click({
-            if ($script:serialBox.Text.Length -gt 0) {
-                [System.Windows.Forms.Clipboard]::SetText($script:serialBox.Text)
-            }
-        })
-        $btnClear.Add_Click({
-            $script:emu.ClearSerialLog()
-            $script:lastSerialBytes = -1
-            $script:serialBox.Text = ""
-        })
+        $btnCopy.Add_Click({ if ($script:serialBox.Text.Length -gt 0) { [System.Windows.Forms.Clipboard]::SetText($script:serialBox.Text) } })
+        $btnClear.Add_Click({ $script:emu.ClearSerialLog(); $script:lastSerialBytes = -1; $script:serialBox.Text = "" })
         $chkHex.Add_CheckedChanged({ $script:lastSerialBytes = -1 })
 
-        $sf.Controls.Add($tb)
-        $sf.Controls.Add($topBar)
-
-        $sf.Add_FormClosing({
-            param($s, $e)
-            if (-not $script:isShuttingDown) {
-                $e.Cancel = $true
-                $s.Hide()
-            }
-        })
+        $sf.Controls.Add($tb); $sf.Controls.Add($topBar)
+        $sf.Add_FormClosing({ param($s, $e) if (-not $script:isShuttingDown) { $e.Cancel = $true; $s.Hide() } })
     }
 
     $script:lastSerialBytes = -1
@@ -3395,25 +3997,16 @@ function Show-ApuScope {
         $af.BackColor = [System.Drawing.Color]::FromArgb(18, 20, 24)
         $af.ForeColor = [System.Drawing.Color]::Gainsboro
 
-        $topBar = New-Object System.Windows.Forms.Panel
-        $topBar.Dock = "Top"
-        $topBar.Height = 34
-        $topBar.BackColor = [System.Drawing.Color]::FromArgb(30, 33, 41)
-
+        $topBar = New-Object System.Windows.Forms.Panel; $topBar.Dock = "Top"; $topBar.Height = 34; $topBar.BackColor = [System.Drawing.Color]::FromArgb(30, 33, 41)
         $c1 = New-Object System.Windows.Forms.CheckBox; $c1.Text = "CH1 Pulse+Sw"; $c1.Location = New-Object System.Drawing.Point(10, 7);  $c1.AutoSize = $true; $c1.Checked = $script:emu.Audio.EnableCh1
         $c2 = New-Object System.Windows.Forms.CheckBox; $c2.Text = "CH2 Pulse";    $c2.Location = New-Object System.Drawing.Point(130, 7); $c2.AutoSize = $true; $c2.Checked = $script:emu.Audio.EnableCh2
         $c3 = New-Object System.Windows.Forms.CheckBox; $c3.Text = "CH3 Wave";     $c3.Location = New-Object System.Drawing.Point(225, 7); $c3.AutoSize = $true; $c3.Checked = $script:emu.Audio.EnableCh3
         $c4 = New-Object System.Windows.Forms.CheckBox; $c4.Text = "CH4 Noise";    $c4.Location = New-Object System.Drawing.Point(315, 7); $c4.AutoSize = $true; $c4.Checked = $script:emu.Audio.EnableCh4
         $cTr = New-Object System.Windows.Forms.CheckBox; $cTr.Text = "Trigger estable"; $cTr.Location = New-Object System.Drawing.Point(420, 7); $cTr.AutoSize = $true; $cTr.Checked = $true
 
-        $sc = New-Object GbDmgV6Dev.ApuScopeCanvas
-
-        $script:scopeForm = $af
-        $script:scopeCanvas = $sc
-        $script:chkScopeCh1 = $c1
-        $script:chkScopeCh2 = $c2
-        $script:chkScopeCh3 = $c3
-        $script:chkScopeCh4 = $c4
+        $sc = New-Object GbDmgV7Dev.ApuScopeCanvas
+        $script:scopeForm = $af; $script:scopeCanvas = $sc
+        $script:chkScopeCh1 = $c1; $script:chkScopeCh2 = $c2; $script:chkScopeCh3 = $c3; $script:chkScopeCh4 = $c4
 
         $c1.Add_Click({ param($s, $e) $script:emu.Audio.EnableCh1 = $s.Checked; Sync-ApuChannelChecks })
         $c2.Add_Click({ param($s, $e) $script:emu.Audio.EnableCh2 = $s.Checked; Sync-ApuChannelChecks })
@@ -3422,17 +4015,8 @@ function Show-ApuScope {
         $cTr.Add_CheckedChanged({ param($s, $e) $script:scopeCanvas.StabilizeTrigger = $s.Checked })
 
         $topBar.Controls.AddRange(@($c1, $c2, $c3, $c4, $cTr))
-        $af.Controls.Add($sc)
-        $af.Controls.Add($topBar)
-
-        $af.Add_FormClosing({
-            param($s, $e)
-            if (-not $script:isShuttingDown) {
-                $e.Cancel = $true
-                $s.Hide()
-                $script:emu.Audio.ScopeCaptureEnabled = $false
-            }
-        })
+        $af.Controls.Add($sc); $af.Controls.Add($topBar)
+        $af.Add_FormClosing({ param($s, $e) if (-not $script:isShuttingDown) { $e.Cancel = $true; $s.Hide(); $script:emu.Audio.ScopeCaptureEnabled = $false } })
     }
 
     Sync-ApuChannelChecks
@@ -3440,6 +4024,274 @@ function Show-ApuScope {
     $script:scopeForm.Show()
     $script:scopeForm.BringToFront()
 }
+
+function Show-CpuDebugger {
+    if ($null -eq $script:cpuForm -or $script:cpuForm.IsDisposed) {
+        $bgDark = [System.Drawing.Color]::FromArgb(20, 22, 27)
+        $panelDark = [System.Drawing.Color]::FromArgb(30, 33, 41)
+        $boxBg = [System.Drawing.Color]::FromArgb(14, 16, 20)
+        $monoFont = New-Object System.Drawing.Font("Consolas", 9.5)
+
+        $cf = New-Object System.Windows.Forms.Form
+        $cf.Text = "Dev - Depurador CPU Sharp SM83"
+        $cf.ClientSize = New-Object System.Drawing.Size(780, 680)
+        $cf.MinimumSize = New-Object System.Drawing.Size(796, 718)
+        $cf.KeyPreview = $true
+        $cf.StartPosition = "Manual"
+        $cf.Location = New-Object System.Drawing.Point(([Math]::Max(20, $script:form.Right + 10)), ([Math]::Max(20, $script:form.Top)))
+        $cf.BackColor = $bgDark
+        $cf.ForeColor = [System.Drawing.Color]::Gainsboro
+
+        # Barra superior d'execucio
+        $topBar = New-Object System.Windows.Forms.Panel
+        $topBar.Location = New-Object System.Drawing.Point(10, 8)
+        $topBar.Size = New-Object System.Drawing.Size(760, 38)
+        $topBar.BackColor = $panelDark
+        $topBar.Anchor = "Top, Left, Right"
+
+        $btnRun  = New-Object System.Windows.Forms.Button; $btnRun.Text  = "Pausa (F5)"; $btnRun.Location  = New-Object System.Drawing.Point(8, 6);   $btnRun.Size  = New-Object System.Drawing.Size(92, 26); $btnRun.FlatStyle  = "Flat"
+        $btnInto = New-Object System.Windows.Forms.Button; $btnInto.Text = "Step (F11)"; $btnInto.Location = New-Object System.Drawing.Point(106, 6); $btnInto.Size = New-Object System.Drawing.Size(88, 26); $btnInto.FlatStyle = "Flat"
+        $btnOver = New-Object System.Windows.Forms.Button; $btnOver.Text = "Over (F8)";  $btnOver.Location = New-Object System.Drawing.Point(200, 6); $btnOver.Size = New-Object System.Drawing.Size(84, 26); $btnOver.FlatStyle = "Flat"
+        $btnLine = New-Object System.Windows.Forms.Button; $btnLine.Text = "Scanline";   $btnLine.Location = New-Object System.Drawing.Point(290, 6); $btnLine.Size = New-Object System.Drawing.Size(78, 26); $btnLine.FlatStyle = "Flat"
+        $btnFrm  = New-Object System.Windows.Forms.Button; $btnFrm.Text  = "Frame (F7)"; $btnFrm.Location  = New-Object System.Drawing.Point(374, 6); $btnFrm.Size  = New-Object System.Drawing.Size(88, 26); $btnFrm.FlatStyle  = "Flat"
+        $lblBrk  = New-Object System.Windows.Forms.Label;  $lblBrk.Text  = "Estat: ..."; $lblBrk.Location  = New-Object System.Drawing.Point(472, 11); $lblBrk.Size = New-Object System.Drawing.Size(280, 18); $lblBrk.Font = New-Object System.Drawing.Font("Consolas", 8.5, [System.Drawing.FontStyle]::Bold); $lblBrk.Anchor = "Top, Left, Right"
+        $topBar.Controls.AddRange(@($btnRun, $btnInto, $btnOver, $btnLine, $btnFrm, $lblBrk))
+
+        # Panell esquerre: Desassemblador (allargat i redimensionable)
+        $lblDis = New-Object System.Windows.Forms.Label; $lblDis.Text = "Desassemblador (>: PC  *: Breakpoint)"; $lblDis.Location = New-Object System.Drawing.Point(10, 54); $lblDis.AutoSize = $true; $lblDis.ForeColor = [System.Drawing.Color]::FromArgb(136, 192, 112)
+        $chkFollow = New-Object System.Windows.Forms.CheckBox; $chkFollow.Text = "Seguir PC"; $chkFollow.Location = New-Object System.Drawing.Point(320, 52); $chkFollow.AutoSize = $true; $chkFollow.Checked = $true; $chkFollow.Anchor = "Top, Right"
+
+        $txtDisAddr = New-Object System.Windows.Forms.TextBox; $txtDisAddr.Location = New-Object System.Drawing.Point(10, 76); $txtDisAddr.Size = New-Object System.Drawing.Size(68, 24); $txtDisAddr.Font = $monoFont; $txtDisAddr.Text = "0100"; $txtDisAddr.BackColor = $boxBg; $txtDisAddr.ForeColor = [System.Drawing.Color]::White
+        $btnGoDis = New-Object System.Windows.Forms.Button; $btnGoDis.Text = "Anar"; $btnGoDis.Location = New-Object System.Drawing.Point(84, 75); $btnGoDis.Size = New-Object System.Drawing.Size(56, 26); $btnGoDis.FlatStyle = "Flat"
+        $btnGoPc  = New-Object System.Windows.Forms.Button; $btnGoPc.Text  = "PC";   $btnGoPc.Location  = New-Object System.Drawing.Point(146, 75); $btnGoPc.Size = New-Object System.Drawing.Size(44, 26); $btnGoPc.FlatStyle  = "Flat"
+
+        $disBox = New-Object System.Windows.Forms.TextBox
+        $disBox.Location = New-Object System.Drawing.Point(10, 108)
+        $disBox.Size = New-Object System.Drawing.Size(420, 560)
+        $disBox.Anchor = "Top, Bottom, Left, Right"
+        $disBox.Multiline = $true; $disBox.ReadOnly = $true; $disBox.WordWrap = $false; $disBox.ScrollBars = "Vertical"
+        $disBox.Font = $monoFont; $disBox.BackColor = $boxBg; $disBox.ForeColor = [System.Drawing.Color]::FromArgb(215, 225, 235)
+
+        # Panell dret: Registres + Pila + Breakpoints/Watchpoints
+        $lblRegs = New-Object System.Windows.Forms.Label; $lblRegs.Text = "Registres i Flags"; $lblRegs.Location = New-Object System.Drawing.Point(442, 54); $lblRegs.AutoSize = $true; $lblRegs.ForeColor = [System.Drawing.Color]::FromArgb(136, 192, 112); $lblRegs.Anchor = "Top, Right"
+        $regsBox = New-Object System.Windows.Forms.TextBox
+        $regsBox.Location = New-Object System.Drawing.Point(442, 76)
+        $regsBox.Size = New-Object System.Drawing.Size(328, 184)
+        $regsBox.Anchor = "Top, Right"
+        $regsBox.Multiline = $true; $regsBox.ReadOnly = $true; $regsBox.WordWrap = $false
+        $regsBox.Font = $monoFont; $regsBox.BackColor = $boxBg; $regsBox.ForeColor = [System.Drawing.Color]::FromArgb(136, 224, 128)
+
+        $lblStack = New-Object System.Windows.Forms.Label; $lblStack.Text = "Pila (SP)"; $lblStack.Location = New-Object System.Drawing.Point(442, 268); $lblStack.AutoSize = $true; $lblStack.ForeColor = [System.Drawing.Color]::FromArgb(136, 192, 112); $lblStack.Anchor = "Top, Right"
+        $stackBox = New-Object System.Windows.Forms.TextBox
+        $stackBox.Location = New-Object System.Drawing.Point(442, 290)
+        $stackBox.Size = New-Object System.Drawing.Size(328, 152)
+        $stackBox.Anchor = "Top, Right"
+        $stackBox.Multiline = $true; $stackBox.ReadOnly = $true; $stackBox.WordWrap = $false
+        $stackBox.Font = $monoFont; $stackBox.BackColor = $boxBg; $stackBox.ForeColor = [System.Drawing.Color]::FromArgb(180, 210, 240)
+
+        $lblBp = New-Object System.Windows.Forms.Label; $lblBp.Text = "Breakpoints (PC) i Watchpoints (Write)"; $lblBp.Location = New-Object System.Drawing.Point(442, 450); $lblBp.AutoSize = $true; $lblBp.ForeColor = [System.Drawing.Color]::FromArgb(136, 192, 112); $lblBp.Anchor = "Top, Right"
+        $txtBpAddr = New-Object System.Windows.Forms.TextBox; $txtBpAddr.Location = New-Object System.Drawing.Point(442, 472); $txtBpAddr.Size = New-Object System.Drawing.Size(68, 24); $txtBpAddr.Font = $monoFont; $txtBpAddr.Text = "0100"; $txtBpAddr.BackColor = $boxBg; $txtBpAddr.ForeColor = [System.Drawing.Color]::White; $txtBpAddr.Anchor = "Top, Right"
+        $btnAddBp  = New-Object System.Windows.Forms.Button;  $btnAddBp.Text  = "+BP";     $btnAddBp.Location  = New-Object System.Drawing.Point(516, 471); $btnAddBp.Size  = New-Object System.Drawing.Size(48, 26); $btnAddBp.FlatStyle  = "Flat"; $btnAddBp.Anchor  = "Top, Right"
+        $btnAddWp  = New-Object System.Windows.Forms.Button;  $btnAddWp.Text  = "+WP";     $btnAddWp.Location  = New-Object System.Drawing.Point(568, 471); $btnAddWp.Size  = New-Object System.Drawing.Size(48, 26); $btnAddWp.FlatStyle  = "Flat"; $btnAddWp.Anchor  = "Top, Right"
+        $btnDelBp  = New-Object System.Windows.Forms.Button;  $btnDelBp.Text  = "Treure";  $btnDelBp.Location  = New-Object System.Drawing.Point(622, 471); $btnDelBp.Size  = New-Object System.Drawing.Size(68, 26); $btnDelBp.FlatStyle  = "Flat"; $btnDelBp.Anchor  = "Top, Right"
+        $btnClrBp  = New-Object System.Windows.Forms.Button;  $btnClrBp.Text  = "Netejar"; $btnClrBp.Location  = New-Object System.Drawing.Point(694, 471); $btnClrBp.Size  = New-Object System.Drawing.Size(76, 26); $btnClrBp.FlatStyle  = "Flat"; $btnClrBp.Anchor  = "Top, Right"
+
+        $bpList = New-Object System.Windows.Forms.ListBox
+        $bpList.Location = New-Object System.Drawing.Point(442, 502)
+        $bpList.Size = New-Object System.Drawing.Size(328, 166)
+        $bpList.Anchor = "Top, Bottom, Right"
+        $bpList.Font = $monoFont; $bpList.BackColor = $boxBg; $bpList.ForeColor = [System.Drawing.Color]::Khaki
+
+        $script:cpuForm = $cf; $script:cpuDisasmBox = $disBox; $script:cpuRegsBox = $regsBox; $script:cpuStackBox = $stackBox
+        $script:cpuBpList = $bpList; $script:cpuAddrInput = $txtBpAddr; $script:cpuDisasmAddrInput = $txtDisAddr
+        $script:chkCpuFollowPc = $chkFollow; $script:cpuBreakLbl = $lblBrk; $script:btnCpuRunPause = $btnRun
+
+        $btnRun.Add_Click({ Toggle-PauseExecution })
+        $btnInto.Add_Click({ Invoke-CpuStepInto })
+        $btnOver.Add_Click({ Invoke-CpuStepOver })
+        $btnLine.Add_Click({ Invoke-CpuStepScanline })
+        $btnFrm.Add_Click({ Invoke-CpuStepFrame })
+
+        $btnGoDis.Add_Click({
+            [uint16]$a = 0
+            if (Parse-HexUInt16 $script:cpuDisasmAddrInput.Text ([ref]$a)) {
+                $script:chkCpuFollowPc.Checked = $false
+                $script:cpuDisasmBase = $a
+                Update-CpuDebuggerView
+            }
+        })
+        $btnGoPc.Add_Click({ $script:chkCpuFollowPc.Checked = $true; Update-CpuDebuggerView })
+
+        $btnAddBp.Add_Click({
+            [uint16]$a = 0
+            if (Parse-HexUInt16 $script:cpuAddrInput.Text ([ref]$a)) {
+                $script:emu.AddBreakpoint($a)
+                Refresh-BreakpointList
+                Update-CpuDebuggerView
+            }
+        })
+        $btnAddWp.Add_Click({
+            [uint16]$a = 0
+            if (Parse-HexUInt16 $script:cpuAddrInput.Text ([ref]$a)) {
+                $script:emu.AddWatchpoint($a)
+                Refresh-BreakpointList
+            }
+        })
+        $btnDelBp.Add_Click({
+            $sel = $script:cpuBpList.SelectedItem
+            if ($null -ne $sel) {
+                $str = [string]$sel
+                [uint16]$a = 0
+                if (Parse-HexUInt16 ($str.Substring(3)) ([ref]$a)) {
+                    if ($str.StartsWith("BP")) { $script:emu.RemoveBreakpoint($a) }
+                    elseif ($str.StartsWith("WP")) { $script:emu.RemoveWatchpoint($a) }
+                    Refresh-BreakpointList
+                    Update-CpuDebuggerView
+                }
+            }
+        })
+        $btnClrBp.Add_Click({
+            $script:emu.ClearBreakpoints()
+            $script:emu.ClearWatchpoints()
+            Refresh-BreakpointList
+            Update-CpuDebuggerView
+        })
+
+        $cf.Add_KeyDown({
+            param($s, $e)
+            switch ($e.KeyCode) {
+                ([System.Windows.Forms.Keys]::F5)  { Toggle-PauseExecution; $e.Handled = $true }
+                ([System.Windows.Forms.Keys]::F7)  { Invoke-CpuStepFrame;   $e.Handled = $true }
+                ([System.Windows.Forms.Keys]::F8)  { Invoke-CpuStepOver;    $e.Handled = $true }
+                ([System.Windows.Forms.Keys]::F11) { Invoke-CpuStepInto;    $e.Handled = $true }
+            }
+        })
+
+        $cf.Controls.AddRange(@($topBar, $lblDis, $chkFollow, $txtDisAddr, $btnGoDis, $btnGoPc, $disBox, $lblRegs, $regsBox, $lblStack, $stackBox, $lblBp, $txtBpAddr, $btnAddBp, $btnAddWp, $btnDelBp, $btnClrBp, $bpList))
+        $cf.Add_FormClosing({ param($s, $e) if (-not $script:isShuttingDown) { $e.Cancel = $true; $s.Hide() } })
+    }
+
+    Refresh-BreakpointList
+    $script:cpuForm.Show()
+    $script:cpuForm.BringToFront()
+    Update-CpuDebuggerView
+}
+
+function Show-HexEditor {
+    if ($null -eq $script:hexForm -or $script:hexForm.IsDisposed) {
+        $bgDark = [System.Drawing.Color]::FromArgb(20, 22, 27)
+        $panelDark = [System.Drawing.Color]::FromArgb(30, 33, 41)
+        $boxBg = [System.Drawing.Color]::FromArgb(14, 16, 20)
+        $monoFont = New-Object System.Drawing.Font("Consolas", 9.5)
+
+        $hf = New-Object System.Windows.Forms.Form
+        $hf.Text = "Dev - Visor i Editor Hexadecimal de Memoria (64 KB)"
+        $hf.ClientSize = New-Object System.Drawing.Size(700, 410)
+        $hf.FormBorderStyle = "FixedDialog"
+        $hf.MaximizeBox = $false
+        $hf.StartPosition = "Manual"
+        $hf.Location = New-Object System.Drawing.Point(([Math]::Max(20, $script:form.Left + 60)), ([Math]::Max(20, $script:form.Top + 120)))
+        $hf.BackColor = $bgDark
+        $hf.ForeColor = [System.Drawing.Color]::Gainsboro
+
+        # Fila 1: Salts rapids per regio de memoria
+        $bar1 = New-Object System.Windows.Forms.Panel; $bar1.Location = New-Object System.Drawing.Point(10, 8); $bar1.Size = New-Object System.Drawing.Size(680, 34); $bar1.BackColor = $panelDark
+        $regions = @(
+            @{ Name = "ROM0"; Addr = [uint16]0x0000 },
+            @{ Name = "ROMN"; Addr = [uint16]0x4000 },
+            @{ Name = "VRAM"; Addr = [uint16]0x8000 },
+            @{ Name = "ERAM"; Addr = [uint16]0xA000 },
+            @{ Name = "WRAM"; Addr = [uint16]0xC000 },
+            @{ Name = "OAM";  Addr = [uint16]0xFE00 },
+            @{ Name = "I/O";  Addr = [uint16]0xFF00 },
+            @{ Name = "HRAM"; Addr = [uint16]0xFF80 }
+        )
+        $x = 8
+        foreach ($r in $regions) {
+            $b = New-Object System.Windows.Forms.Button
+            $b.Text = $r.Name; $b.Tag = $r.Addr
+            $b.Location = New-Object System.Drawing.Point($x, 5); $b.Size = New-Object System.Drawing.Size(78, 24); $b.FlatStyle = "Flat"
+            $b.Add_Click({ param($s, $e) Set-HexBaseAddress ([uint16]$s.Tag) })
+            $bar1.Controls.Add($b)
+            $x += 83
+        }
+
+        # Fila 2: Adreca, paginacio i auto-refresh
+        $bar2 = New-Object System.Windows.Forms.Panel; $bar2.Location = New-Object System.Drawing.Point(10, 46); $bar2.Size = New-Object System.Drawing.Size(680, 34); $bar2.BackColor = $panelDark
+        $lblAddr = New-Object System.Windows.Forms.Label; $lblAddr.Text = "Adreca ($):"; $lblAddr.Location = New-Object System.Drawing.Point(8, 9); $lblAddr.AutoSize = $true
+        $txtAddr = New-Object System.Windows.Forms.TextBox; $txtAddr.Location = New-Object System.Drawing.Point(84, 6); $txtAddr.Size = New-Object System.Drawing.Size(64, 22); $txtAddr.Font = $monoFont; $txtAddr.Text = "C000"; $txtAddr.BackColor = $boxBg; $txtAddr.ForeColor = [System.Drawing.Color]::White
+        $btnGo   = New-Object System.Windows.Forms.Button; $btnGo.Text   = "Anar";      $btnGo.Location   = New-Object System.Drawing.Point(154, 5); $btnGo.Size   = New-Object System.Drawing.Size(58, 24); $btnGo.FlatStyle   = "Flat"
+        $btnPrev = New-Object System.Windows.Forms.Button; $btnPrev.Text = "-256 B";    $btnPrev.Location = New-Object System.Drawing.Point(222, 5); $btnPrev.Size = New-Object System.Drawing.Size(68, 24); $btnPrev.FlatStyle = "Flat"
+        $btnNext = New-Object System.Windows.Forms.Button; $btnNext.Text = "+256 B";    $btnNext.Location = New-Object System.Drawing.Point(296, 5); $btnNext.Size = New-Object System.Drawing.Size(68, 24); $btnNext.FlatStyle = "Flat"
+        $chkAuto = New-Object System.Windows.Forms.CheckBox; $chkAuto.Text = "Auto-refresc (20 Hz)"; $chkAuto.Location = New-Object System.Drawing.Point(384, 8); $chkAuto.AutoSize = $true; $chkAuto.Checked = $true
+        $bar2.Controls.AddRange(@($lblAddr, $txtAddr, $btnGo, $btnPrev, $btnNext, $chkAuto))
+
+        # Bolcat Hexadecimal (16 files x 16 bytes = 256 bytes)
+        $dumpBox = New-Object System.Windows.Forms.TextBox
+        $dumpBox.Location = New-Object System.Drawing.Point(10, 86); $dumpBox.Size = New-Object System.Drawing.Size(680, 266)
+        $dumpBox.Multiline = $true; $dumpBox.ReadOnly = $true; $dumpBox.WordWrap = $false
+        $dumpBox.Font = $monoFont; $dumpBox.BackColor = $boxBg; $dumpBox.ForeColor = [System.Drawing.Color]::FromArgb(205, 220, 235)
+
+        # Fila inferior: Editor Poke + Watchpoint
+        $bar3 = New-Object System.Windows.Forms.Panel; $bar3.Location = New-Object System.Drawing.Point(10, 358); $bar3.Size = New-Object System.Drawing.Size(680, 42); $bar3.BackColor = $panelDark
+        $lblPA = New-Object System.Windows.Forms.Label; $lblPA.Text = "Poke Addr ($):"; $lblPA.Location = New-Object System.Drawing.Point(8, 12); $lblPA.AutoSize = $true
+        $txtPA = New-Object System.Windows.Forms.TextBox; $txtPA.Location = New-Object System.Drawing.Point(104, 9); $txtPA.Size = New-Object System.Drawing.Size(62, 22); $txtPA.Font = $monoFont; $txtPA.Text = "C000"; $txtPA.BackColor = $boxBg; $txtPA.ForeColor = [System.Drawing.Color]::White
+        $lblPV = New-Object System.Windows.Forms.Label; $lblPV.Text = "Valor ($):"; $lblPV.Location = New-Object System.Drawing.Point(176, 12); $lblPV.AutoSize = $true
+        $txtPV = New-Object System.Windows.Forms.TextBox; $txtPV.Location = New-Object System.Drawing.Point(244, 9); $txtPV.Size = New-Object System.Drawing.Size(42, 22); $txtPV.Font = $monoFont; $txtPV.Text = "00"; $txtPV.BackColor = $boxBg; $txtPV.ForeColor = [System.Drawing.Color]::White
+        $btnPoke = New-Object System.Windows.Forms.Button; $btnPoke.Text = "Escriure (Poke)"; $btnPoke.Location = New-Object System.Drawing.Point(296, 8); $btnPoke.Size = New-Object System.Drawing.Size(112, 25); $btnPoke.FlatStyle = "Flat"
+        $btnWp   = New-Object System.Windows.Forms.Button; $btnWp.Text   = "+Watchpoint";     $btnWp.Location   = New-Object System.Drawing.Point(414, 8); $btnWp.Size   = New-Object System.Drawing.Size(96, 25);  $btnWp.FlatStyle   = "Flat"
+        $lblSt   = New-Object System.Windows.Forms.Label;  $lblSt.Text   = "";                $lblSt.Location   = New-Object System.Drawing.Point(518, 12); $lblSt.Size  = New-Object System.Drawing.Size(156, 18); $lblSt.ForeColor = [System.Drawing.Color]::Cyan
+        $bar3.Controls.AddRange(@($lblPA, $txtPA, $lblPV, $txtPV, $btnPoke, $btnWp, $lblSt))
+
+        $script:hexForm = $hf; $script:hexDumpBox = $dumpBox; $script:hexAddrInput = $txtAddr
+        $script:hexPokeAddrInput = $txtPA; $script:hexPokeValInput = $txtPV; $script:chkHexAuto = $chkAuto; $script:hexStatusLbl = $lblSt
+
+        $btnGo.Add_Click({
+            [uint16]$a = 0
+            if (Parse-HexUInt16 $script:hexAddrInput.Text ([ref]$a)) { Set-HexBaseAddress $a }
+        })
+        $btnPrev.Add_Click({
+            $next = [Math]::Max(0, ([int]$script:hexBaseAddr) - 256)
+            Set-HexBaseAddress ([uint16]$next)
+        })
+        $btnNext.Add_Click({
+            $next = [Math]::Min(0xFF00, ([int]$script:hexBaseAddr) + 256)
+            Set-HexBaseAddress ([uint16]$next)
+        })
+        $btnPoke.Add_Click({
+            [uint16]$a = 0; [byte]$v = 0
+            if (-not (Parse-HexUInt16 $script:hexPokeAddrInput.Text ([ref]$a)) -or -not (Parse-HexByte $script:hexPokeValInput.Text ([ref]$v))) {
+                $script:hexStatusLbl.Text = "Hex no valid"
+                return
+            }
+            if ($script:emu.PokeByte($a, $v)) {
+                $script:hexStatusLbl.Text = ('OK: ${0:X4} = ${1:X2}' -f $a, $v)
+                Update-HexViewer
+            }
+            else {
+                $script:hexStatusLbl.Text = "Adreca nomes lectura"
+            }
+        })
+        $btnWp.Add_Click({
+            [uint16]$a = 0
+            if (Parse-HexUInt16 $script:hexPokeAddrInput.Text ([ref]$a)) {
+                $script:emu.AddWatchpoint($a)
+                Refresh-BreakpointList
+                $script:hexStatusLbl.Text = ('WP afegit: ${0:X4}' -f $a)
+            }
+        })
+
+        $hf.Controls.AddRange(@($bar1, $bar2, $dumpBox, $bar3))
+        $hf.Add_FormClosing({ param($s, $e) if (-not $script:isShuttingDown) { $e.Cancel = $true; $s.Hide() } })
+    }
+
+    $script:hexForm.Show()
+    $script:hexForm.BringToFront()
+    Update-HexViewer
+}
+
+# --- Carrega configuracio desada abans de crear els menus ---
+Load-UserConfig
 
 # --- Interficie principal WinForms ---
 $script:form = New-Object System.Windows.Forms.Form
@@ -3461,38 +4313,29 @@ $mSlot = New-Object System.Windows.Forms.ToolStripMenuItem("Ranura Save State (1
 $script:slotItems = @()
 for ($s = 1; $s -le 5; $s++) {
     $si = New-Object System.Windows.Forms.ToolStripMenuItem("Slot $s")
-    $si.Tag = $s
-    $si.Checked = ($s -eq 1)
+    $si.Tag = $s; $si.Checked = ($s -eq 1)
     $si.Add_Click({ param($sender, $e) Select-StateSlot $sender.Tag })
     $mSlot.DropDownItems.Add($si) | Out-Null
     $script:slotItems += $si
 }
 $miReset = New-Object System.Windows.Forms.ToolStripMenuItem("&Reiniciar (R)")
 $miPause = New-Object System.Windows.Forms.ToolStripMenuItem("&Pausa (P)")
-$miExit = New-Object System.Windows.Forms.ToolStripMenuItem("&Sortir")
+$miExit  = New-Object System.Windows.Forms.ToolStripMenuItem("&Sortir")
 $mFile.DropDownItems.AddRange(@(
-    $miOpen,
-    (New-Object System.Windows.Forms.ToolStripSeparator),
-    $miSaveState, $miLoadState, $mSlot,
-    (New-Object System.Windows.Forms.ToolStripSeparator),
-    $miReset, $miPause,
-    (New-Object System.Windows.Forms.ToolStripSeparator),
-    $miExit
+    $miOpen, (New-Object System.Windows.Forms.ToolStripSeparator),
+    $miSaveState, $miLoadState, $mSlot, (New-Object System.Windows.Forms.ToolStripSeparator),
+    $miReset, $miPause, (New-Object System.Windows.Forms.ToolStripSeparator), $miExit
 ))
 
 $mVideo = New-Object System.Windows.Forms.ToolStripMenuItem("&Video")
-$script:miBlend = New-Object System.Windows.Forms.ToolStripMenuItem("LCD Ghosting / Anti-parpelleig (F5)")
-$script:miBlend.Checked = $true
-$script:miIntScale = New-Object System.Windows.Forms.ToolStripMenuItem("Escalat enter exacte 1x/2x/3x/4x (F6)")
-$script:miIntScale.Checked = $true
-$script:miVSync = New-Object System.Windows.Forms.ToolStripMenuItem("VSync amb DWM (F7)")
-$script:miVSync.Checked = $true
-$script:miSmooth = New-Object System.Windows.Forms.ToolStripMenuItem("Filtre suau bilineal (F8)")
-$script:miSmooth.Checked = $false
+$script:miBlend    = New-Object System.Windows.Forms.ToolStripMenuItem("LCD Ghosting / Anti-parpelleig (F5)");      $script:miBlend.Checked    = $script:runner.FrameBlend
+$script:miIntScale = New-Object System.Windows.Forms.ToolStripMenuItem("Escalat enter exacte 1x/2x/3x/4x (F6)");    $script:miIntScale.Checked = $script:canvas.IntegerScale
+$script:miVSync    = New-Object System.Windows.Forms.ToolStripMenuItem("VSync amb DWM (F7)");                       $script:miVSync.Checked    = $script:runner.VSync
+$script:miSmooth   = New-Object System.Windows.Forms.ToolStripMenuItem("Filtre suau bilineal (F8)");                $script:miSmooth.Checked   = $script:canvas.SmoothFilter
 $mVideo.DropDownItems.AddRange(@($script:miBlend, $script:miIntScale, $script:miVSync, $script:miSmooth))
 
 $mAudio = New-Object System.Windows.Forms.ToolStripMenuItem("A&udio")
-$script:miMute = New-Object System.Windows.Forms.ToolStripMenuItem("Silenciar (M)")
+$script:miMute = New-Object System.Windows.Forms.ToolStripMenuItem("Silenciar (M)"); $script:miMute.Checked = $script:emu.Audio.Muted
 $miVolUp = New-Object System.Windows.Forms.ToolStripMenuItem("Pujar volum (+)")
 $miVolDown = New-Object System.Windows.Forms.ToolStripMenuItem("Baixar volum (-)")
 $script:miCh1 = New-Object System.Windows.Forms.ToolStripMenuItem("Canal 1: Pulse + Sweep"); $script:miCh1.Checked = $true
@@ -3502,44 +4345,43 @@ $script:miCh4 = New-Object System.Windows.Forms.ToolStripMenuItem("Canal 4: Nois
 $miTestTone = New-Object System.Windows.Forms.ToolStripMenuItem("Provar so (to 440 Hz)")
 $miAudioDiag = New-Object System.Windows.Forms.ToolStripMenuItem("Diagnostic d'audio...")
 $mAudio.DropDownItems.AddRange(@(
-    $script:miMute, $miVolUp, $miVolDown,
-    (New-Object System.Windows.Forms.ToolStripSeparator),
-    $script:miCh1, $script:miCh2, $script:miCh3, $script:miCh4,
-    (New-Object System.Windows.Forms.ToolStripSeparator),
+    $script:miMute, $miVolUp, $miVolDown, (New-Object System.Windows.Forms.ToolStripSeparator),
+    $script:miCh1, $script:miCh2, $script:miCh3, $script:miCh4, (New-Object System.Windows.Forms.ToolStripSeparator),
     $miTestTone, $miAudioDiag
 ))
 
 $mPal = New-Object System.Windows.Forms.ToolStripMenuItem("&Paleta")
+$script:paletteItems = @()
 for ($i = 0; $i -lt $script:palettes.Count; $i++) {
     $item = New-Object System.Windows.Forms.ToolStripMenuItem("$($script:palettes[$i].Name) (F$($i+1))")
     $item.Tag = $i
-    $item.Add_Click({ param($s, $e) Set-GbPalette $s.Tag })
+    $item.Checked = ($i -eq $script:paletteIndex)
+    $item.Add_Click({ param($s, $e) Set-GbPalette $s.Tag $true })
     $mPal.DropDownItems.Add($item) | Out-Null
+    $script:paletteItems += $item
 }
 
-# Menu Dev (Fase 1)
+# Menu Dev (Fase 1 + Fase 2)
 $mDev = New-Object System.Windows.Forms.ToolStripMenuItem("&Dev")
-$miDevVram = New-Object System.Windows.Forms.ToolStripMenuItem("Visor VRAM i Tilemaps")
-$miDevVram.ShortcutKeys = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D1
-$miDevSerial = New-Object System.Windows.Forms.ToolStripMenuItem("Consola Port Serie (0xFF01/02)")
-$miDevSerial.ShortcutKeys = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D2
-$miDevScope = New-Object System.Windows.Forms.ToolStripMenuItem("Oscil·loscopi APU (4 Canals)")
-$miDevScope.ShortcutKeys = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D3
-$script:miLayerBg  = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Background");    $script:miLayerBg.Checked = $true
-$script:miLayerWin = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Window");        $script:miLayerWin.Checked = $true
-$script:miLayerObj = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Sprites (OBJ)"); $script:miLayerObj.Checked = $true
+$miDevVram   = New-Object System.Windows.Forms.ToolStripMenuItem("Visor VRAM i Tilemaps");              $miDevVram.ShortcutKeys   = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D1
+$miDevSerial = New-Object System.Windows.Forms.ToolStripMenuItem("Consola Port Serie (0xFF01/02)");     $miDevSerial.ShortcutKeys = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D2
+$miDevScope  = New-Object System.Windows.Forms.ToolStripMenuItem("Oscil·loscopi APU (4 Canals)");       $miDevScope.ShortcutKeys  = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D3
+$miDevCpu    = New-Object System.Windows.Forms.ToolStripMenuItem("Depurador CPU SM83 (Desassemblador)"); $miDevCpu.ShortcutKeys   = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D4
+$miDevHex    = New-Object System.Windows.Forms.ToolStripMenuItem("Visor / Editor Hexadecimal (64 KB)"); $miDevHex.ShortcutKeys    = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D5
+$script:miLayerBg  = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Background");         $script:miLayerBg.Checked  = $true
+$script:miLayerWin = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Window");             $script:miLayerWin.Checked = $true
+$script:miLayerObj = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Sprites (OBJ)");      $script:miLayerObj.Checked = $true
 $miDevAll = New-Object System.Windows.Forms.ToolStripMenuItem("Obrir totes les eines Dev")
 $mDev.DropDownItems.AddRange(@(
-    $miDevVram, $miDevSerial, $miDevScope,
-    (New-Object System.Windows.Forms.ToolStripSeparator),
-    $script:miLayerBg, $script:miLayerWin, $script:miLayerObj,
-    (New-Object System.Windows.Forms.ToolStripSeparator),
+    $miDevVram, $miDevSerial, $miDevScope, (New-Object System.Windows.Forms.ToolStripSeparator),
+    $miDevCpu, $miDevHex, (New-Object System.Windows.Forms.ToolStripSeparator),
+    $script:miLayerBg, $script:miLayerWin, $script:miLayerObj, (New-Object System.Windows.Forms.ToolStripSeparator),
     $miDevAll
 ))
 
 $mCtrl = New-Object System.Windows.Forms.ToolStripMenuItem("&Controls")
 $miSwapAB = New-Object System.Windows.Forms.ToolStripMenuItem("Comandament estil Nintendo (B=A, A=B)")
-$miSwapAB.Checked = $false
+$miSwapAB.Checked = $script:gamepad.SwapAB
 $miHelp = New-Object System.Windows.Forms.ToolStripMenuItem("Veure controls i dreceres...")
 $mCtrl.DropDownItems.AddRange(@($miSwapAB, (New-Object System.Windows.Forms.ToolStripSeparator), $miHelp))
 
@@ -3547,6 +4389,7 @@ $miSwapAB.Add_Click({
     param($s, $e)
     $script:gamepad.SwapAB = -not $script:gamepad.SwapAB
     $s.Checked = $script:gamepad.SwapAB
+    Save-UserConfig
 })
 
 $miHelp.Add_Click({
@@ -3569,12 +4412,14 @@ Save States i Bateria:
   1 - 5           : Triar ranura (.st1 - .st5)
   Partides (.sav) : Auto-desat i carrega automatica
 
-Eines Dev (Fase 1):
+Eines Dev (Fase 1 + Fase 2):
   Ctrl+1          : Visor VRAM, Tilemaps i capes PPU
   Ctrl+2          : Consola Port Serie (tests Blargg / printf)
   Ctrl+3          : Oscil·loscopi APU 4 Canals + Wave RAM
+  Ctrl+4          : Depurador CPU SM83 (F5 Run, F11 Step, F8 Over, F7 Frame)
+  Ctrl+5          : Visor / Editor Hexadecimal (64 KB + Poke + Watchpoints)
 
-Video i Audio:
+Video i Audio (desat automatic a GameBoyDMG_config.json):
   F1-F4 Paletes | F5 LCD | F6 Enter | F7 VSync | F8 Suau
   M Silenci     | + / - Volum
 "@
@@ -3591,9 +4436,7 @@ $script:statusStrip.ForeColor = [System.Drawing.Color]::Gainsboro
 $script:statusStrip.SizingGrip = $false
 
 $script:statusLabel = New-Object System.Windows.Forms.ToolStripStatusLabel($script:baseStatusText)
-$script:statusLabel.Spring = $true
-$script:statusLabel.TextAlign = "MiddleLeft"
-$script:statusLabel.ForeColor = [System.Drawing.Color]::Gainsboro
+$script:statusLabel.Spring = $true; $script:statusLabel.TextAlign = "MiddleLeft"; $script:statusLabel.ForeColor = [System.Drawing.Color]::Gainsboro
 
 $script:fpsLabel = New-Object System.Windows.Forms.ToolStripStatusLabel("0 FPS")
 $script:fpsLabel.ForeColor = [System.Drawing.Color]::White
@@ -3604,16 +4447,20 @@ $script:form.Controls.Add($script:canvas)
 $script:form.Controls.Add($script:statusStrip)
 $script:form.Controls.Add($script:menuStrip)
 
-# Funcions de commutacio
-function Toggle-Blend { $script:runner.FrameBlend = -not $script:runner.FrameBlend; $script:miBlend.Checked = $script:runner.FrameBlend; $script:runner.ForceRepaint() }
-function Toggle-IntScale { $script:canvas.IntegerScale = -not $script:canvas.IntegerScale; $script:miIntScale.Checked = $script:canvas.IntegerScale; $script:canvas.Invalidate() }
-function Toggle-VSync { $script:runner.VSync = -not $script:runner.VSync; $script:miVSync.Checked = $script:runner.VSync }
-function Toggle-Smooth { $script:canvas.SmoothFilter = -not $script:canvas.SmoothFilter; $script:miSmooth.Checked = $script:canvas.SmoothFilter; $script:canvas.Invalidate() }
-function Toggle-Mute { $script:emu.Audio.Muted = -not $script:emu.Audio.Muted; $script:miMute.Checked = $script:emu.Audio.Muted }
+# Aplica paleta carregada del JSON
+Set-GbPalette $script:paletteIndex $false
+
+# Funcions de commutacio (amb desat a JSON)
+function Toggle-Blend    { $script:runner.FrameBlend   = -not $script:runner.FrameBlend;   $script:miBlend.Checked    = $script:runner.FrameBlend;   $script:runner.ForceRepaint(); Save-UserConfig }
+function Toggle-IntScale { $script:canvas.IntegerScale = -not $script:canvas.IntegerScale; $script:miIntScale.Checked = $script:canvas.IntegerScale; $script:canvas.Invalidate();   Save-UserConfig }
+function Toggle-VSync    { $script:runner.VSync        = -not $script:runner.VSync;        $script:miVSync.Checked    = $script:runner.VSync;        Save-UserConfig }
+function Toggle-Smooth   { $script:canvas.SmoothFilter = -not $script:canvas.SmoothFilter; $script:miSmooth.Checked   = $script:canvas.SmoothFilter; $script:canvas.Invalidate();   Save-UserConfig }
+function Toggle-Mute     { $script:emu.Audio.Muted     = -not $script:emu.Audio.Muted;     $script:miMute.Checked     = $script:emu.Audio.Muted;     Save-UserConfig }
 function Adjust-Volume([float]$delta) {
     $v = [Math]::Max(0.0, [Math]::Min(1.0, [Math]::Round($script:emu.Audio.UserVolume + $delta, 2)))
     $script:emu.Audio.UserVolume = [float]$v
     if ($v -gt 0 -and $script:emu.Audio.Muted) { $script:emu.Audio.Muted = $false; $script:miMute.Checked = $false }
+    Save-UserConfig
 }
 
 $script:miBlend.Add_Click({ Toggle-Blend })
@@ -3635,10 +4482,12 @@ $miAudioDiag.Add_Click({
 $miDevVram.Add_Click({ Show-VramViewer })
 $miDevSerial.Add_Click({ Show-SerialConsole })
 $miDevScope.Add_Click({ Show-ApuScope })
+$miDevCpu.Add_Click({ Show-CpuDebugger })
+$miDevHex.Add_Click({ Show-HexEditor })
 $script:miLayerBg.Add_Click({ $script:emu.LayerBg = -not $script:emu.LayerBg; Sync-PpuLayerChecks })
 $script:miLayerWin.Add_Click({ $script:emu.LayerWin = -not $script:emu.LayerWin; Sync-PpuLayerChecks })
 $script:miLayerObj.Add_Click({ $script:emu.LayerObj = -not $script:emu.LayerObj; Sync-PpuLayerChecks })
-$miDevAll.Add_Click({ Show-VramViewer; Show-SerialConsole; Show-ApuScope })
+$miDevAll.Add_Click({ Show-VramViewer; Show-SerialConsole; Show-ApuScope; Show-CpuDebugger; Show-HexEditor })
 
 $miOpen.Add_Click({
     $ofd = New-Object System.Windows.Forms.OpenFileDialog
@@ -3647,8 +4496,8 @@ $miOpen.Add_Click({
 })
 $miSaveState.Add_Click({ Save-CurrentState })
 $miLoadState.Add_Click({ Load-CurrentState })
-$miReset.Add_Click({ if ($script:emu.RomLoaded) { $script:emu.Reset() } })
-$miPause.Add_Click({ $script:runner.Paused = -not $script:runner.Paused })
+$miReset.Add_Click({ if ($script:emu.RomLoaded) { $script:emu.Reset(); Update-CpuDebuggerView; Update-HexViewer } })
+$miPause.Add_Click({ Toggle-PauseExecution })
 $miExit.Add_Click({ $script:form.Close() })
 
 $script:form.Add_DragEnter({
@@ -3689,17 +4538,17 @@ $script:form.Add_KeyDown({
     }
     switch ($e.KeyCode) {
         ([System.Windows.Forms.Keys]::Space)    { $script:runner.KeyboardTurbo = $true; $e.SuppressKeyPress = $true }
-        ([System.Windows.Forms.Keys]::P)        { $script:runner.Paused = -not $script:runner.Paused }
-        ([System.Windows.Forms.Keys]::R)        { if ($script:emu.RomLoaded) { $script:emu.Reset() } }
+        ([System.Windows.Forms.Keys]::P)        { Toggle-PauseExecution }
+        ([System.Windows.Forms.Keys]::R)        { if ($script:emu.RomLoaded) { $script:emu.Reset(); Update-CpuDebuggerView; Update-HexViewer } }
         ([System.Windows.Forms.Keys]::M)        { Toggle-Mute }
         ([System.Windows.Forms.Keys]::Add)      { Adjust-Volume 0.1 }
         ([System.Windows.Forms.Keys]::Oemplus)  { Adjust-Volume 0.1 }
         ([System.Windows.Forms.Keys]::Subtract) { Adjust-Volume -0.1 }
         ([System.Windows.Forms.Keys]::OemMinus) { Adjust-Volume -0.1 }
-        ([System.Windows.Forms.Keys]::F1)       { Set-GbPalette 0 }
-        ([System.Windows.Forms.Keys]::F2)       { Set-GbPalette 1 }
-        ([System.Windows.Forms.Keys]::F3)       { Set-GbPalette 2 }
-        ([System.Windows.Forms.Keys]::F4)       { Set-GbPalette 3 }
+        ([System.Windows.Forms.Keys]::F1)       { Set-GbPalette 0 $true }
+        ([System.Windows.Forms.Keys]::F2)       { Set-GbPalette 1 $true }
+        ([System.Windows.Forms.Keys]::F3)       { Set-GbPalette 2 $true }
+        ([System.Windows.Forms.Keys]::F4)       { Set-GbPalette 3 $true }
         ([System.Windows.Forms.Keys]::F5)       { Toggle-Blend }
         ([System.Windows.Forms.Keys]::F6)       { Toggle-IntScale }
         ([System.Windows.Forms.Keys]::F7)       { Toggle-VSync }
@@ -3727,10 +4576,24 @@ $script:form.Add_KeyUp({
     }
 })
 
-# Timer de refresc d'eines Dev (~20 Hz nomes quan alguna finestra Dev es visible)
+# Timer de refresc d'eines Dev (~20 Hz)
 $script:devTimer = New-Object System.Windows.Forms.Timer
 $script:devTimer.Interval = 50
 $script:devTimer.Add_Tick({
+    # Notificacio instantania quan salta un Breakpoint o Watchpoint
+    if ($script:emu.BreakTriggered -and $script:emu.LastBreakReason -ne $script:lastHandledBreakReason) {
+        $script:lastHandledBreakReason = $script:emu.LastBreakReason
+        Show-StatusToast $script:emu.LastBreakReason 4
+        if ($null -eq $script:cpuForm -or $script:cpuForm.IsDisposed -or -not $script:cpuForm.Visible) {
+            Show-CpuDebugger
+        }
+        else {
+            Update-CpuDebuggerView
+            $script:cpuForm.BringToFront()
+        }
+        Update-HexViewer
+    }
+
     if ($null -ne $script:vramForm -and -not $script:vramForm.IsDisposed -and $script:vramForm.Visible) {
         $script:emu.RenderVramTiles($script:vramTilesCanvas.Pixels, $script:chkVramBgp.Checked)
         $script:vramTilesCanvas.Invalidate()
@@ -3774,6 +4637,14 @@ $script:devTimer.Add_Tick({
     if ($null -ne $script:scopeForm -and -not $script:scopeForm.IsDisposed -and $script:scopeForm.Visible) {
         $script:scopeCanvas.UpdateFromApu($script:emu.Audio)
     }
+
+    if ($null -ne $script:cpuForm -and -not $script:cpuForm.IsDisposed -and $script:cpuForm.Visible -and -not $script:runner.Paused) {
+        Update-CpuDebuggerView
+    }
+
+    if ($null -ne $script:hexForm -and -not $script:hexForm.IsDisposed -and $script:hexForm.Visible -and $script:chkHexAuto.Checked) {
+        Update-HexViewer
+    }
 })
 
 # Timer lleuger per barra d'estat i auto-desat .sav
@@ -3787,7 +4658,7 @@ $script:uiTimer.Add_Tick({
         $script:statusLabel.Text = $script:baseStatusText
     }
 
-    $tag = if ($script:runner.Paused) { " [PAUSA]" } elseif ($script:runner.ActiveTurbo) { " [TURBO]" } else { "" }
+    $tag = if ($script:emu.BreakTriggered) { " [BREAK]" } elseif ($script:runner.Paused) { " [PAUSA]" } elseif ($script:runner.ActiveTurbo) { " [TURBO]" } else { "" }
     $volPct = [int][Math]::Round($script:emu.Audio.UserVolume * 100)
     $pk = $script:audio.RecentPeak
     $script:audio.RecentPeak = 0
@@ -3825,16 +4696,17 @@ $script:form.Add_FormClosing({
     $script:uiTimer.Stop()
     $script:runner.Stop()
     Save-BatteryRam $false
+    Save-UserConfig
 
-    if ($null -ne $script:vramForm -and -not $script:vramForm.IsDisposed) { $script:vramForm.Close(); $script:vramForm.Dispose() }
-    if ($null -ne $script:serialForm -and -not $script:serialForm.IsDisposed) { $script:serialForm.Close(); $script:serialForm.Dispose() }
-    if ($null -ne $script:scopeForm -and -not $script:scopeForm.IsDisposed) { $script:scopeForm.Close(); $script:scopeForm.Dispose() }
+    foreach ($w in @($script:vramForm, $script:serialForm, $script:scopeForm, $script:cpuForm, $script:hexForm)) {
+        if ($null -ne $w -and -not $w.IsDisposed) { $w.Close(); $w.Dispose() }
+    }
 })
 
 $script:form.Add_FormClosed({
     $script:audio.Dispose()
     $script:canvas.Dispose()
-    [GbDmgV6Dev.NativeMethods]::timeEndPeriod(1) | Out-Null
+    [GbDmgV7Dev.NativeMethods]::timeEndPeriod(1) | Out-Null
 })
 
 [void]$script:form.ShowDialog()
