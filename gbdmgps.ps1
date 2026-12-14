@@ -1,6 +1,7 @@
-# ==============================================================================
-# GameBoyDMG.ps1 (v5 - GbDmgV5)
-# Emulador autonom de Nintendo Game Boy (DMG-01) en PowerShell + C# (Add-Type)
+﻿# ==============================================================================
+# GameBoyDMG_Dev.ps1 (v6-Dev - GbDmgV6Dev)
+# Emulador autonom de Nintendo Game Boy (DMG-01) - Edicio Desenvolupadors (Fase 1)
+# Inclou: Visor VRAM/Tilemaps + Capes PPU, Consola Port Serie, Oscil·loscopi APU
 # Codi creat per Gemini
 # ==============================================================================
 
@@ -11,7 +12,7 @@ param(
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-if (-not ([System.Management.Automation.PSTypeName]'GbDmgV5.Emulator').Type) {
+if (-not ([System.Management.Automation.PSTypeName]'GbDmgV6Dev.Emulator').Type) {
     $refAssemblies = @(
         [System.Windows.Forms.Panel].Assembly.Location
         [System.Windows.Forms.IWin32Window].Assembly.Location
@@ -19,11 +20,14 @@ if (-not ([System.Management.Automation.PSTypeName]'GbDmgV5.Emulator').Type) {
         [System.Drawing.Bitmap].Assembly.Location
         [System.Drawing.Color].Assembly.Location
         [System.Drawing.Rectangle].Assembly.Location
+        [System.Drawing.Font].Assembly.Location
+        [System.Drawing.Pen].Assembly.Location
     ) | Where-Object { $_ } | Select-Object -Unique
 
     $csharpCode = @'
-// Nucli Game Boy DMG (GbDmgV5) - Codi creat per Gemini
+// Nucli Game Boy DMG Dev (GbDmgV6Dev - Fase 1) - Codi creat per Gemini
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -34,7 +38,7 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
-namespace GbDmgV5
+namespace GbDmgV6Dev
 {
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     public struct WAVEFORMATEX
@@ -78,6 +82,23 @@ namespace GbDmgV5
     {
         public uint dwPacketNumber;
         public XINPUT_GAMEPAD Gamepad;
+    }
+
+    public struct PpuSnapshot
+    {
+        public byte Lcdc, Stat, Scx, Scy, Ly, Lyc, Wy, Wx, Bgp, Obp0, Obp1;
+    }
+
+    public struct ApuChannelInfo
+    {
+        public bool Power;
+        public int MasterVolL, MasterVolR;
+        public byte Panning;
+
+        public bool Ch1On; public double Ch1Hz; public int Ch1Vol; public int Ch1Duty;
+        public bool Ch2On; public double Ch2Hz; public int Ch2Vol; public int Ch2Duty;
+        public bool Ch3On; public double Ch3Hz; public int Ch3VolCode;
+        public bool Ch4On; public int Ch4Vol; public bool Ch4Width7;
     }
 
     public static class NativeMethods
@@ -141,11 +162,11 @@ namespace GbDmgV5
         private const ushort BTN_Y          = 0x8000;
         private const int STICK_DEADZONE    = 8500;
 
-        private int apiVersion = 0; // 14, 13, 910, 0=none
+        private int apiVersion = 0;
         private int activeSlot = -1;
         private int rescanCountdown = 0;
 
-        public volatile bool SwapAB = false; // false = A/Y->A, B/X->B | true = B/Y->A, A/X->B (estil Nintendo)
+        public volatile bool SwapAB = false;
         public volatile bool Connected = false;
         public volatile int ConnectedIndex = -1;
 
@@ -164,10 +185,9 @@ namespace GbDmgV5
             if (apiVersion == 14) return NativeMethods.XInputGetState14(index, out state);
             if (apiVersion == 13) return NativeMethods.XInputGetState13(index, out state);
             if (apiVersion == 910) return NativeMethods.XInputGetState910(index, out state);
-            return 1167u; // ERROR_DEVICE_NOT_CONNECTED
+            return 1167u;
         }
 
-        // Retorna mascares actives a nivell baix (1 = lliure, 0 = premut)
         public void Poll(out byte dirMask, out byte btnMask, out bool turbo)
         {
             dirMask = 0x0F;
@@ -186,15 +206,8 @@ namespace GbDmgV5
 
             if (activeSlot >= 0)
             {
-                if (GetState((uint)activeSlot, out st) == 0u)
-                {
-                    ok = true;
-                }
-                else
-                {
-                    activeSlot = -1;
-                    rescanCountdown = 0;
-                }
+                if (GetState((uint)activeSlot, out st) == 0u) ok = true;
+                else { activeSlot = -1; rescanCountdown = 0; }
             }
 
             if (!ok)
@@ -219,7 +232,7 @@ namespace GbDmgV5
 
                 if (!ok)
                 {
-                    rescanCountdown = 60; // Re-escaneja cada ~1 segon si no hi ha comandament
+                    rescanCountdown = 60;
                     Connected = false;
                     ConnectedIndex = -1;
                     return;
@@ -233,13 +246,11 @@ namespace GbDmgV5
             short lx = st.Gamepad.sThumbLX;
             short ly = st.Gamepad.sThumbLY;
 
-            // Direccions (0:Right, 1:Left, 2:Up, 3:Down)
             if ((b & BTN_DPAD_RIGHT) != 0 || lx > STICK_DEADZONE)  dirMask &= unchecked((byte)~0x01);
             if ((b & BTN_DPAD_LEFT) != 0  || lx < -STICK_DEADZONE) dirMask &= unchecked((byte)~0x02);
             if ((b & BTN_DPAD_UP) != 0    || ly > STICK_DEADZONE)  dirMask &= unchecked((byte)~0x04);
             if ((b & BTN_DPAD_DOWN) != 0  || ly < -STICK_DEADZONE) dirMask &= unchecked((byte)~0x08);
 
-            // Botons (0:A, 1:B, 2:Select, 3:Start)
             bool pressA, pressB;
             if (!SwapAB)
             {
@@ -488,10 +499,11 @@ namespace GbDmgV5
         }
     }
 
-    // APU completa de Game Boy DMG
+    // APU completa de Game Boy DMG + buffers circulars per a oscil·loscopi de 4 canals
     public class Apu
     {
         public const double BaseCyclesPerSample = 4194304.0 / WaveOutPlayer.SampleRate;
+        public const int ScopeSamples = 256;
 
         private static readonly byte[,] DutyTable = new byte[,]
         {
@@ -548,9 +560,18 @@ namespace GbDmgV5
         private double cyclesPerSample = BaseCyclesPerSample;
         private double sampleAccum;
         private float mixSumL, mixSumR;
+        private float ch1Sum, ch2Sum, ch3Sum, ch4Sum;
         private int mixCount;
         private float hpfCapL, hpfCapR;
 
+        // Ring buffers d'oscil·loscopi (actualitzats a 44.1 kHz sense lock)
+        private readonly float[] scopeCh1 = new float[ScopeSamples];
+        private readonly float[] scopeCh2 = new float[ScopeSamples];
+        private readonly float[] scopeCh3 = new float[ScopeSamples];
+        private readonly float[] scopeCh4 = new float[ScopeSamples];
+        private volatile int scopeWritePos = 0;
+
+        public volatile bool ScopeCaptureEnabled = false;
         public volatile bool Muted = false;
         public volatile float UserVolume = 0.75f;
         public volatile bool EnableCh1 = true;
@@ -567,6 +588,44 @@ namespace GbDmgV5
         }
 
         public void SetRateSkew(double skew) { cyclesPerSample = BaseCyclesPerSample * skew; }
+
+        public void CopyScopeSnapshot(float[] dst1, float[] dst2, float[] dst3, float[] dst4, byte[] dstWave, out ApuChannelInfo info)
+        {
+            int pos = scopeWritePos;
+            for (int i = 0; i < ScopeSamples; i++)
+            {
+                int idx = (pos + i) & (ScopeSamples - 1);
+                dst1[i] = scopeCh1[idx];
+                dst2[i] = scopeCh2[idx];
+                dst3[i] = scopeCh3[idx];
+                dst4[i] = scopeCh4[idx];
+            }
+            Buffer.BlockCopy(waveRam, 0, dstWave, 0, 16);
+
+            info = new ApuChannelInfo();
+            info.Power = power;
+            info.MasterVolL = masterVolL;
+            info.MasterVolR = masterVolR;
+            info.Panning = panning;
+
+            info.Ch1On = power && ch1Enabled && ch1Dac && EnableCh1;
+            info.Ch1Hz = (2048 - ch1Freq) > 0 ? (131072.0 / (2048 - ch1Freq)) : 0.0;
+            info.Ch1Vol = ch1Vol;
+            info.Ch1Duty = ch1Duty;
+
+            info.Ch2On = power && ch2Enabled && ch2Dac && EnableCh2;
+            info.Ch2Hz = (2048 - ch2Freq) > 0 ? (131072.0 / (2048 - ch2Freq)) : 0.0;
+            info.Ch2Vol = ch2Vol;
+            info.Ch2Duty = ch2Duty;
+
+            info.Ch3On = power && ch3Enabled && ch3Dac && EnableCh3 && ch3VolCode != 0;
+            info.Ch3Hz = (2048 - ch3Freq) > 0 ? (65536.0 / (2048 - ch3Freq)) : 0.0;
+            info.Ch3VolCode = ch3VolCode;
+
+            info.Ch4On = power && ch4Enabled && ch4Dac && EnableCh4;
+            info.Ch4Vol = ch4Vol;
+            info.Ch4Width7 = ch4Width7;
+        }
 
         public void SaveState(BinaryWriter w)
         {
@@ -629,7 +688,7 @@ namespace GbDmgV5
 
             masterVolL = r.ReadInt32(); masterVolR = r.ReadInt32(); panning = r.ReadByte();
 
-            sampleAccum = 0.0; mixSumL = 0f; mixSumR = 0f; mixCount = 0;
+            sampleAccum = 0.0; mixSumL = 0f; mixSumR = 0f; ch1Sum = ch2Sum = ch3Sum = ch4Sum = 0f; mixCount = 0;
             hpfCapL = 0f; hpfCapR = 0f;
             if (player != null) player.FlushSilence();
         }
@@ -670,6 +729,10 @@ namespace GbDmgV5
         {
             Array.Clear(regs, 0, regs.Length);
             for (int i = 0; i < 16; i++) waveRam[i] = (byte)((i & 1) == 0 ? 0x00 : 0xFF);
+            Array.Clear(scopeCh1, 0, ScopeSamples);
+            Array.Clear(scopeCh2, 0, ScopeSamples);
+            Array.Clear(scopeCh3, 0, ScopeSamples);
+            Array.Clear(scopeCh4, 0, ScopeSamples);
 
             DisableAllChannels();
             power = true;
@@ -684,7 +747,7 @@ namespace GbDmgV5
             WriteReg(0xFF24, 0x77); WriteReg(0xFF25, 0xF3);
 
             ch1Enabled = ch2Enabled = ch3Enabled = ch4Enabled = false;
-            sampleAccum = 0.0; mixSumL = 0f; mixSumR = 0f; mixCount = 0; hpfCapL = 0f; hpfCapR = 0f;
+            sampleAccum = 0.0; mixSumL = 0f; mixSumR = 0f; ch1Sum = ch2Sum = ch3Sum = ch4Sum = 0f; mixCount = 0; hpfCapL = 0f; hpfCapR = 0f;
         }
 
         private void DisableAllChannels()
@@ -906,6 +969,8 @@ namespace GbDmgV5
                 int step = (cycles >= 4) ? 4 : cycles;
                 cycles -= step;
 
+                float c1 = 0f, c2 = 0f, c3 = 0f, c4 = 0f;
+
                 if (power)
                 {
                     fsCounter += step;
@@ -945,7 +1010,6 @@ namespace GbDmgV5
                         }
                     }
 
-                    float c1 = 0f, c2 = 0f, c3 = 0f, c4 = 0f;
                     if (ch1Dac && EnableCh1) { int s = (ch1Enabled && DutyTable[ch1Duty, ch1DutyPos] != 0) ? ch1Vol : 0; c1 = (s / 7.5f) - 1.0f; }
                     if (ch2Dac && EnableCh2) { int s = (ch2Enabled && DutyTable[ch2Duty, ch2DutyPos] != 0) ? ch2Vol : 0; c2 = (s / 7.5f) - 1.0f; }
                     if (ch3Dac && EnableCh3)
@@ -973,6 +1037,15 @@ namespace GbDmgV5
 
                     mixSumL += left * ((masterVolL + 1) / 32.0f);
                     mixSumR += right * ((masterVolR + 1) / 32.0f);
+
+                    if (ScopeCaptureEnabled)
+                    {
+                        // Centrat a 0 (-1..+1) nomes quan el canal esta actiu per visualitzacio neta
+                        ch1Sum += (ch1Enabled && ch1Dac && EnableCh1) ? ((DutyTable[ch1Duty, ch1DutyPos] != 0 ? 1f : -1f) * (ch1Vol / 15.0f)) : 0f;
+                        ch2Sum += (ch2Enabled && ch2Dac && EnableCh2) ? ((DutyTable[ch2Duty, ch2DutyPos] != 0 ? 1f : -1f) * (ch2Vol / 15.0f)) : 0f;
+                        ch3Sum += (ch3Enabled && ch3Dac && EnableCh3 && ch3VolCode != 0) ? c3 : 0f;
+                        ch4Sum += (ch4Enabled && ch4Dac && EnableCh4) ? (((ch4Lfsr & 1) == 0 ? 1f : -1f) * (ch4Vol / 15.0f)) : 0f;
+                    }
                 }
 
                 mixCount++;
@@ -981,9 +1054,23 @@ namespace GbDmgV5
                 if (sampleAccum >= cyclesPerSample)
                 {
                     sampleAccum -= cyclesPerSample;
-                    float inL = (mixCount > 0) ? (mixSumL / mixCount) : 0f;
-                    float inR = (mixCount > 0) ? (mixSumR / mixCount) : 0f;
-                    mixSumL = 0f; mixSumR = 0f; mixCount = 0;
+                    float inv = (mixCount > 0) ? (1.0f / mixCount) : 0f;
+                    float inL = mixSumL * inv;
+                    float inR = mixSumR * inv;
+
+                    if (ScopeCaptureEnabled)
+                    {
+                        int wp = scopeWritePos;
+                        scopeCh1[wp] = ch1Sum * inv;
+                        scopeCh2[wp] = ch2Sum * inv;
+                        scopeCh3[wp] = ch3Sum * inv;
+                        scopeCh4[wp] = ch4Sum * inv;
+                        scopeWritePos = (wp + 1) & (ScopeSamples - 1);
+                    }
+
+                    mixSumL = 0f; mixSumR = 0f;
+                    ch1Sum = ch2Sum = ch3Sum = ch4Sum = 0f;
+                    mixCount = 0;
 
                     float outL = inL - hpfCapL; hpfCapL = inL - outL * 0.996f;
                     float outR = inR - hpfCapR; hpfCapR = inR - outR * 0.996f;
@@ -1010,8 +1097,14 @@ namespace GbDmgV5
         private readonly object emuLock = new object();
         private readonly object frameLock = new object();
         private readonly object keyLock = new object();
+        private readonly object serialLock = new object();
 
         public readonly Apu Audio;
+
+        // Commutadors de capes PPU (Dev)
+        public volatile bool LayerBg = true;
+        public volatile bool LayerWin = true;
+        public volatile bool LayerObj = true;
 
         private byte A, F, B, C, D, E, H, L;
         private ushort SP, PC;
@@ -1030,7 +1123,7 @@ namespace GbDmgV5
         private byte ie;
         private byte ifReg;
 
-        private int mbcType; // 0=NONE, 1=MBC1, 2=MBC2, 3=MBC3, 5=MBC5
+        private int mbcType;
         private int romBanks = 2;
         private int ramBanks = 0;
         private bool hasBattery;
@@ -1039,7 +1132,6 @@ namespace GbDmgV5
         private int ramBank = 0;
         private int mbcMode = 0;
 
-        // Seguiment de RAM modificada per auto-desat .sav en calent
         private bool ramDirty = false;
         private int lastRamWriteTick = 0;
 
@@ -1047,7 +1139,14 @@ namespace GbDmgV5
         private int timaCounter;
         private byte tima, tma, tac;
 
-        // Joypad: teclat + XInput combinats (actiu a nivell baix)
+        // Port Serie (0xFF01 SB / 0xFF02 SC)
+        private byte serialSb;
+        private byte serialSc;
+        private bool serialTransferring;
+        private int serialCycles;
+        private readonly List<byte> serialLog = new List<byte>();
+        private long serialTotalBytes = 0;
+
         private byte joySelect = 0x30;
         private byte joyDir = 0x0F;
         private byte joyBtn = 0x0F;
@@ -1106,11 +1205,7 @@ namespace GbDmgV5
         private static uint ComputeHash(byte[] data)
         {
             uint h = 2166136261u;
-            for (int i = 0; i < data.Length; i++)
-            {
-                h ^= data[i];
-                h *= 16777619u;
-            }
+            for (int i = 0; i < data.Length; i++) { h ^= data[i]; h *= 16777619u; }
             return h;
         }
 
@@ -1125,6 +1220,153 @@ namespace GbDmgV5
                 if (!RomLoaded) ClearAllBuffers();
             }
         }
+
+        // ================= DEV INSPECTORS (VRAM / TILEMAP / SERIAL) =================
+
+        public PpuSnapshot GetPpuSnapshot()
+        {
+            lock (emuLock)
+            {
+                PpuSnapshot s = new PpuSnapshot();
+                s.Lcdc = lcdc; s.Stat = stat; s.Scx = scx; s.Scy = scy;
+                s.Ly = ly; s.Lyc = lyc; s.Wy = wy; s.Wx = wx;
+                s.Bgp = bgp; s.Obp0 = obp0; s.Obp1 = obp1;
+                return s;
+            }
+        }
+
+        // Dibuixa els 384 tiles de VRAM (0x8000..0x97FF) en 128x192 (16x24 tiles)
+        public void RenderVramTiles(int[] dst128x192, bool applyBgp)
+        {
+            lock (emuLock)
+            {
+                byte pMap = applyBgp ? bgp : (byte)0xE4; // 0xE4 = identitat 0,1,2,3
+                for (int t = 0; t < 384; t++)
+                {
+                    int tx = (t & 15) * 8;
+                    int ty = (t >> 4) * 8;
+                    int baseAddr = t * 16;
+
+                    for (int row = 0; row < 8; row++)
+                    {
+                        byte lo = vram[baseAddr + row * 2];
+                        byte hi = vram[baseAddr + row * 2 + 1];
+                        int dstRow = (ty + row) * 128 + tx;
+                        for (int col = 0; col < 8; col++)
+                        {
+                            int bit = 7 - col;
+                            int ci = (((hi >> bit) & 1) << 1) | ((lo >> bit) & 1);
+                            dst128x192[dstRow + col] = palette[(pMap >> (ci * 2)) & 3];
+                        }
+                    }
+                }
+            }
+        }
+
+        // mapMode: 0=Auto (BG LCDC bit 3), 1=0x9800, 2=0x9C00
+        // addrMode: 0=Auto (LCDC bit 4), 1=0x8000 unsigned, 2=0x8800 signed
+        public void RenderTilemap(int[] dst256x256, int mapMode, int addrMode, out byte oScx, out byte oScy, out ushort oMapBase)
+        {
+            lock (emuLock)
+            {
+                bool use9C00 = (mapMode == 2) || (mapMode == 0 && (lcdc & 0x08) != 0);
+                bool unsignedData = (addrMode == 1) || (addrMode == 0 && (lcdc & 0x10) != 0);
+                int mapBase = use9C00 ? 0x1C00 : 0x1800;
+                oMapBase = (ushort)(0x8000 + mapBase);
+                oScx = scx;
+                oScy = scy;
+
+                for (int ty = 0; ty < 32; ty++)
+                {
+                    int mapRow = mapBase + ty * 32;
+                    for (int tx = 0; tx < 32; tx++)
+                    {
+                        byte tileId = vram[mapRow + tx];
+                        int tileAddr = unsignedData ? (tileId * 16) : (0x1000 + ((sbyte)tileId) * 16);
+                        int pxBaseX = tx * 8;
+                        int pxBaseY = ty * 8;
+
+                        for (int row = 0; row < 8; row++)
+                        {
+                            byte lo = vram[tileAddr + row * 2];
+                            byte hi = vram[tileAddr + row * 2 + 1];
+                            int dstRow = (pxBaseY + row) * 256 + pxBaseX;
+                            for (int col = 0; col < 8; col++)
+                            {
+                                int bit = 7 - col;
+                                int ci = (((hi >> bit) & 1) << 1) | ((lo >> bit) & 1);
+                                dst256x256[dstRow + col] = palette[(bgp >> (ci * 2)) & 3];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        public string GetTilemapHoverInfo(int tx, int ty, int mapMode, int addrMode)
+        {
+            if (tx < 0 || tx >= 32 || ty < 0 || ty >= 32) return "";
+            lock (emuLock)
+            {
+                bool use9C00 = (mapMode == 2) || (mapMode == 0 && (lcdc & 0x08) != 0);
+                bool unsignedData = (addrMode == 1) || (addrMode == 0 && (lcdc & 0x10) != 0);
+                int mapBase = use9C00 ? 0x1C00 : 0x1800;
+                int mapOff = mapBase + ty * 32 + tx;
+                byte tileId = vram[mapOff];
+                int tileAddr = 0x8000 + (unsignedData ? (tileId * 16) : (0x1000 + ((sbyte)tileId) * 16));
+                return string.Format("Tilemap ({0:D2},{1:D2})  MapAddr=${2:X4}  TileID=${3:X2}  VRAM=${4:X4}",
+                    tx, ty, 0x8000 + mapOff, tileId, tileAddr);
+            }
+        }
+
+        public long GetSerialTotalBytes()
+        {
+            lock (serialLock) { return serialTotalBytes; }
+        }
+
+        public string GetSerialOutput(bool hexMode, out byte oSb, out byte oSc)
+        {
+            oSb = serialSb;
+            oSc = serialSc;
+            lock (serialLock)
+            {
+                if (serialLog.Count == 0) return "";
+                StringBuilder sb = new StringBuilder(serialLog.Count * (hexMode ? 3 : 1));
+                if (hexMode)
+                {
+                    for (int i = 0; i < serialLog.Count; i++)
+                    {
+                        if (i > 0 && (i % 16) == 0) sb.Append("\r\n");
+                        else if (i > 0) sb.Append(' ');
+                        sb.Append(serialLog[i].ToString("X2"));
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < serialLog.Count; i++)
+                    {
+                        byte b = serialLog[i];
+                        if (b == 0x0A) sb.Append("\r\n");
+                        else if (b == 0x0D) { }
+                        else if (b == 0x09) sb.Append('\t');
+                        else if (b >= 32 && b <= 126) sb.Append((char)b);
+                        else sb.Append('.');
+                    }
+                }
+                return sb.ToString();
+            }
+        }
+
+        public void ClearSerialLog()
+        {
+            lock (serialLock)
+            {
+                serialLog.Clear();
+                serialTotalBytes = 0;
+            }
+        }
+
+        // ================= ROM & SAVES =================
 
         public void LoadRom(byte[] data)
         {
@@ -1172,11 +1414,7 @@ namespace GbDmgV5
                     default: mbcType = 1; MbcName = string.Format("0x{0:X2} (MBC1 fallback)", cartType); break;
                 }
 
-                if (mbcType == 2)
-                {
-                    ramBanks = 1;
-                    eram = new byte[512];
-                }
+                if (mbcType == 2) { ramBanks = 1; eram = new byte[512]; }
                 else
                 {
                     switch (rom[0x0149])
@@ -1193,6 +1431,7 @@ namespace GbDmgV5
 
                 ramDirty = false;
                 RomLoaded = true;
+                ClearSerialLog();
                 ResetInternal();
             }
         }
@@ -1209,7 +1448,6 @@ namespace GbDmgV5
             }
         }
 
-        // Retorna la RAM nomes si s'ha modificat i fa >= idleMs des de l'ultima escriptura
         public byte[] ConsumeDirtySaveRam(int idleMs)
         {
             lock (emuLock)
@@ -1235,7 +1473,7 @@ namespace GbDmgV5
             }
         }
 
-        // ================= SAVE STATES =================
+        // ================= SAVE STATES (compatible amb v1 i v2) =================
 
         public byte[] SaveState()
         {
@@ -1247,7 +1485,7 @@ namespace GbDmgV5
                 using (BinaryWriter w = new BinaryWriter(ms))
                 {
                     w.Write((byte)'G'); w.Write((byte)'B'); w.Write((byte)'S'); w.Write((byte)'T');
-                    w.Write((int)1);
+                    w.Write((int)2);
                     w.Write(romHash);
 
                     w.Write(A); w.Write(F); w.Write(B); w.Write(C); w.Write(D); w.Write(E); w.Write(H); w.Write(L);
@@ -1264,7 +1502,6 @@ namespace GbDmgV5
                     w.Write(ie); w.Write(ifReg);
 
                     w.Write(ramEnabled); w.Write(romBank); w.Write(ramBank); w.Write(mbcMode);
-
                     w.Write(divCounter); w.Write(timaCounter); w.Write(tima); w.Write(tma); w.Write(tac);
                     w.Write(joySelect);
 
@@ -1278,6 +1515,9 @@ namespace GbDmgV5
                     }
 
                     Audio.SaveState(w);
+
+                    // Versio 2: estat del port serie
+                    w.Write(serialSb); w.Write(serialSc); w.Write(serialTransferring); w.Write(serialCycles);
 
                     w.Flush();
                     return ms.ToArray();
@@ -1301,7 +1541,7 @@ namespace GbDmgV5
                         throw new InvalidDataException("Capcalera de Save State desconeguda.");
 
                     int ver = r.ReadInt32();
-                    if (ver != 1)
+                    if (ver != 1 && ver != 2)
                         throw new InvalidDataException("Versio de Save State no compatible.");
 
                     uint savedHash = r.ReadUInt32();
@@ -1326,7 +1566,6 @@ namespace GbDmgV5
                     ie = r.ReadByte(); ifReg = r.ReadByte();
 
                     ramEnabled = r.ReadBoolean(); romBank = r.ReadInt32(); ramBank = r.ReadInt32(); mbcMode = r.ReadInt32();
-
                     divCounter = r.ReadInt32(); timaCounter = r.ReadInt32();
                     tima = r.ReadByte(); tma = r.ReadByte(); tac = r.ReadByte();
                     joySelect = r.ReadByte();
@@ -1343,13 +1582,21 @@ namespace GbDmgV5
                         for (int i = 0; i < frontBuffer.Length; i++)
                         {
                             int px = r.ReadInt32();
-                            frontBuffer[i] = px;
-                            prevFrontBuffer[i] = px;
-                            backBuffer[i] = px;
+                            frontBuffer[i] = px; prevFrontBuffer[i] = px; backBuffer[i] = px;
                         }
                     }
 
                     Audio.LoadState(r);
+
+                    if (ver >= 2 && ms.Position + 7 <= ms.Length)
+                    {
+                        serialSb = r.ReadByte(); serialSc = r.ReadByte();
+                        serialTransferring = r.ReadBoolean(); serialCycles = r.ReadInt32();
+                    }
+                    else
+                    {
+                        serialSb = 0; serialSc = 0; serialTransferring = false; serialCycles = 0;
+                    }
 
                     if (hasBattery) { ramDirty = true; lastRamWriteTick = Environment.TickCount; }
                 }
@@ -1373,6 +1620,7 @@ namespace GbDmgV5
 
             ramEnabled = false; romBank = 1; ramBank = 0; mbcMode = 0;
             divCounter = 0xABCC; timaCounter = 0; tima = 0; tma = 0; tac = 0;
+            serialSb = 0; serialSc = 0; serialTransferring = false; serialCycles = 0;
 
             joySelect = 0x30; joyDir = 0x0F; joyBtn = 0x0F;
             lock (keyLock)
@@ -1435,14 +1683,12 @@ namespace GbDmgV5
                 if (btn < 4)
                 {
                     byte mask = (byte)(1 << btn);
-                    if (pressed) kbDir = (byte)(kbDir & ~mask);
-                    else kbDir = (byte)(kbDir | mask);
+                    if (pressed) kbDir = (byte)(kbDir & ~mask); else kbDir = (byte)(kbDir | mask);
                 }
                 else if (btn < 8)
                 {
                     byte mask = (byte)(1 << (btn - 4));
-                    if (pressed) kbBtn = (byte)(kbBtn & ~mask);
-                    else kbBtn = (byte)(kbBtn | mask);
+                    if (pressed) kbBtn = (byte)(kbBtn & ~mask); else kbBtn = (byte)(kbBtn | mask);
                 }
                 UpdateJoyIrqLocked();
             }
@@ -1462,10 +1708,7 @@ namespace GbDmgV5
         {
             byte combDir = (byte)(kbDir & padDir);
             byte combBtn = (byte)(kbBtn & padBtn);
-            if (((lastCombinedDir & ~combDir) != 0) || ((lastCombinedBtn & ~combBtn) != 0))
-            {
-                pendingJoyIrq = true;
-            }
+            if (((lastCombinedDir & ~combDir) != 0) || ((lastCombinedBtn & ~combBtn) != 0)) pendingJoyIrq = true;
             lastCombinedDir = combDir;
             lastCombinedBtn = combBtn;
         }
@@ -1476,11 +1719,7 @@ namespace GbDmgV5
             {
                 joyDir = lastCombinedDir;
                 joyBtn = lastCombinedBtn;
-                if (pendingJoyIrq)
-                {
-                    ifReg |= 0x10;
-                    pendingJoyIrq = false;
-                }
+                if (pendingJoyIrq) { ifReg |= 0x10; pendingJoyIrq = false; }
             }
         }
 
@@ -1499,6 +1738,7 @@ namespace GbDmgV5
                     {
                         int c = StepCpu();
                         UpdateTimers(c);
+                        UpdateSerial(c);
                         UpdatePpu(c);
                         Audio.Step(c, dropAudioIfFull);
                         cycles += c;
@@ -1522,6 +1762,7 @@ namespace GbDmgV5
                     {
                         int c = StepCpu();
                         UpdateTimers(c);
+                        UpdateSerial(c);
                         UpdatePpu(c);
                         Audio.Step(c, dropAudioIfFull);
                         cycles += c;
@@ -1639,6 +1880,8 @@ namespace GbDmgV5
                     if ((joySelect & 0x10) == 0) res &= (byte)(0xF0 | (joyDir & 0x0F));
                     if ((joySelect & 0x20) == 0) res &= (byte)(0xF0 | (joyBtn & 0x0F));
                     return res;
+                case 0xFF01: return serialSb;
+                case 0xFF02: return (byte)(serialSc | 0x7E);
                 case 0xFF04: return (byte)(divCounter >> 8);
                 case 0xFF05: return tima;
                 case 0xFF06: return tma;
@@ -1669,6 +1912,21 @@ namespace GbDmgV5
             switch (addr)
             {
                 case 0xFF00: joySelect = (byte)(val & 0x30); break;
+                case 0xFF01: serialSb = val; break;
+                case 0xFF02:
+                    serialSc = (byte)(val & 0x81);
+                    if ((serialSc & 0x81) == 0x81)
+                    {
+                        lock (serialLock)
+                        {
+                            if (serialLog.Count >= 16384) serialLog.RemoveRange(0, 2048);
+                            serialLog.Add(serialSb);
+                            serialTotalBytes++;
+                        }
+                        serialTransferring = true;
+                        serialCycles = 4096;
+                    }
+                    break;
                 case 0xFF04: divCounter = 0; break;
                 case 0xFF05: tima = val; break;
                 case 0xFF06: tma = val; break;
@@ -1696,6 +1954,19 @@ namespace GbDmgV5
                 case 0xFF4A: wy = val; break;
                 case 0xFF4B: wx = val; break;
                 default: io[addr - 0xFF00] = val; break;
+            }
+        }
+
+        private void UpdateSerial(int cycles)
+        {
+            if (!serialTransferring) return;
+            serialCycles -= cycles;
+            if (serialCycles <= 0)
+            {
+                serialTransferring = false;
+                serialSc &= 0x7F;
+                serialSb = 0xFF;
+                ifReg |= 0x08; // Serial IRQ
             }
         }
 
@@ -1770,7 +2041,7 @@ namespace GbDmgV5
             bool bgEnable = (lcdc & 0x01) != 0;
             bool unsignedData = (lcdc & 0x10) != 0;
 
-            if (bgEnable)
+            if (bgEnable && LayerBg)
             {
                 int mapBase = ((lcdc & 0x08) != 0) ? 0x1C00 : 0x1800;
                 int y = (ly + scy) & 0xFF;
@@ -1798,27 +2069,30 @@ namespace GbDmgV5
 
             if (bgEnable && (lcdc & 0x20) != 0 && ly >= wy && wx <= 166)
             {
-                int winXStart = wx - 7;
-                int mapBase = ((lcdc & 0x40) != 0) ? 0x1C00 : 0x1800;
-                int tileRow = (winLine >> 3) * 32;
-                int fineY = winLine & 7;
-
-                for (int px = Math.Max(0, winXStart); px < 160; px++)
+                if (LayerWin)
                 {
-                    int x = px - winXStart;
-                    byte tileId = vram[mapBase + tileRow + (x >> 3)];
-                    int tileAddr = unsignedData ? (tileId * 16) : (0x1000 + ((sbyte)tileId) * 16);
-                    byte lo = vram[tileAddr + fineY * 2];
-                    byte hi = vram[tileAddr + fineY * 2 + 1];
-                    int bit = 7 - (x & 7);
-                    int colIdx = (((hi >> bit) & 1) << 1) | ((lo >> bit) & 1);
-                    bgColorIdx[px] = (byte)colIdx;
-                    backBuffer[rowOffset + px] = palette[(bgp >> (colIdx * 2)) & 3];
+                    int winXStart = wx - 7;
+                    int mapBase = ((lcdc & 0x40) != 0) ? 0x1C00 : 0x1800;
+                    int tileRow = (winLine >> 3) * 32;
+                    int fineY = winLine & 7;
+
+                    for (int px = Math.Max(0, winXStart); px < 160; px++)
+                    {
+                        int x = px - winXStart;
+                        byte tileId = vram[mapBase + tileRow + (x >> 3)];
+                        int tileAddr = unsignedData ? (tileId * 16) : (0x1000 + ((sbyte)tileId) * 16);
+                        byte lo = vram[tileAddr + fineY * 2];
+                        byte hi = vram[tileAddr + fineY * 2 + 1];
+                        int bit = 7 - (x & 7);
+                        int colIdx = (((hi >> bit) & 1) << 1) | ((lo >> bit) & 1);
+                        bgColorIdx[px] = (byte)colIdx;
+                        backBuffer[rowOffset + px] = palette[(bgp >> (colIdx * 2)) & 3];
+                    }
                 }
                 winLine++;
             }
 
-            if ((lcdc & 0x02) != 0)
+            if ((lcdc & 0x02) != 0 && LayerObj)
             {
                 int spriteH = ((lcdc & 0x04) != 0) ? 16 : 8;
                 int count = 0;
@@ -2070,6 +2344,8 @@ namespace GbDmgV5
         }
     }
 
+    // ================= CONTROLS DE VIDEO I DEV EN C# =================
+
     public class GbCanvas : Panel
     {
         public readonly int[] Pixels = new int[160 * 144];
@@ -2133,6 +2409,343 @@ namespace GbDmgV5
         {
             if (disposing && displayBitmap != null) { displayBitmap.Dispose(); displayBitmap = null; }
             if (pixelHandle.IsAllocated) pixelHandle.Free();
+            base.Dispose(disposing);
+        }
+    }
+
+    // Visor de 384 tiles (128x192 escalat 2x -> 256x384) amb seleccio per ratoli
+    public class VramTilesCanvas : Panel
+    {
+        public readonly int[] Pixels = new int[128 * 192];
+        private GCHandle handle;
+        private Bitmap bmp;
+        public bool ShowGrid = true;
+        public int HoverTileX = -1;
+        public int HoverTileY = -1;
+
+        public VramTilesCanvas()
+        {
+            this.SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.Opaque, true);
+            this.UpdateStyles();
+            this.Size = new Size(256, 384);
+            handle = GCHandle.Alloc(Pixels, GCHandleType.Pinned);
+            bmp = new Bitmap(128, 192, 128 * 4, PixelFormat.Format32bppRgb, handle.AddrOfPinnedObject());
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            g.DrawImage(bmp, 0, 0, 256, 384);
+
+            if (ShowGrid)
+            {
+                using (Pen pGrid = new Pen(Color.FromArgb(45, 0, 0, 0)))
+                using (Pen pBlock = new Pen(Color.FromArgb(160, 255, 200, 0)))
+                {
+                    for (int x = 16; x < 256; x += 16) g.DrawLine(pGrid, x, 0, x, 384);
+                    for (int y = 16; y < 384; y += 16) g.DrawLine(pGrid, 0, y, 256, y);
+                    // Separadors de blocs 0x8000 / 0x8800 / 0x9000
+                    g.DrawLine(pBlock, 0, 128, 256, 128);
+                    g.DrawLine(pBlock, 0, 256, 256, 256);
+                }
+            }
+
+            if (HoverTileX >= 0 && HoverTileX < 16 && HoverTileY >= 0 && HoverTileY < 24)
+            {
+                using (Pen pSel = new Pen(Color.Cyan, 2f))
+                {
+                    g.DrawRectangle(pSel, HoverTileX * 16, HoverTileY * 16, 16, 16);
+                }
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && bmp != null) { bmp.Dispose(); bmp = null; }
+            if (handle.IsAllocated) handle.Free();
+            base.Dispose(disposing);
+        }
+    }
+
+    // Visor de Tilemap (256x256 escalat 2x -> 512x512) amb viewport SCX/SCY wrap-around
+    public class TilemapCanvas : Panel
+    {
+        public readonly int[] Pixels = new int[256 * 256];
+        private GCHandle handle;
+        private Bitmap bmp;
+        public bool ShowViewport = true;
+        public bool ShowGrid = false;
+        public byte Scx = 0;
+        public byte Scy = 0;
+        public int HoverTileX = -1;
+        public int HoverTileY = -1;
+
+        public TilemapCanvas()
+        {
+            this.SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.Opaque, true);
+            this.UpdateStyles();
+            this.Size = new Size(512, 512);
+            handle = GCHandle.Alloc(Pixels, GCHandleType.Pinned);
+            bmp = new Bitmap(256, 256, 256 * 4, PixelFormat.Format32bppRgb, handle.AddrOfPinnedObject());
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            g.DrawImage(bmp, 0, 0, 512, 512);
+
+            if (ShowGrid)
+            {
+                using (Pen pGrid = new Pen(Color.FromArgb(40, 0, 0, 0)))
+                {
+                    for (int i = 16; i < 512; i += 16)
+                    {
+                        g.DrawLine(pGrid, i, 0, i, 512);
+                        g.DrawLine(pGrid, 0, i, 512, i);
+                    }
+                }
+            }
+
+            if (ShowViewport)
+            {
+                using (Pen pView = new Pen(Color.FromArgb(230, 255, 50, 50), 2f))
+                {
+                    DrawWrappedViewport(g, pView, Scx, Scy, 160, 144);
+                }
+            }
+
+            if (HoverTileX >= 0 && HoverTileX < 32 && HoverTileY >= 0 && HoverTileY < 32)
+            {
+                using (Pen pSel = new Pen(Color.Cyan, 2f))
+                {
+                    g.DrawRectangle(pSel, HoverTileX * 16, HoverTileY * 16, 16, 16);
+                }
+            }
+        }
+
+        private static void DrawWrappedViewport(Graphics g, Pen pen, int x0, int y0, int w, int h)
+        {
+            int x1 = (x0 + w) & 255;
+            int y1 = (y0 + h) & 255;
+
+            // Linies horitzontals (dalt i baix)
+            DrawWrappedHLine(g, pen, x0, x1, y0);
+            DrawWrappedHLine(g, pen, x0, x1, y1);
+            // Linies verticals (esquerra i dreta)
+            DrawWrappedVLine(g, pen, x0, y0, y1);
+            DrawWrappedVLine(g, pen, x1, y0, y1);
+        }
+
+        private static void DrawWrappedHLine(Graphics g, Pen pen, int x0, int x1, int y)
+        {
+            int sy = y * 2;
+            if (x0 < x1) g.DrawLine(pen, x0 * 2, sy, x1 * 2, sy);
+            else
+            {
+                g.DrawLine(pen, x0 * 2, sy, 512, sy);
+                g.DrawLine(pen, 0, sy, x1 * 2, sy);
+            }
+        }
+
+        private static void DrawWrappedVLine(Graphics g, Pen pen, int x, int y0, int y1)
+        {
+            int sx = x * 2;
+            if (y0 < y1) g.DrawLine(pen, sx, y0 * 2, sx, y1 * 2);
+            else
+            {
+                g.DrawLine(pen, sx, y0 * 2, sx, 512);
+                g.DrawLine(pen, sx, 0, sx, y1 * 2);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && bmp != null) { bmp.Dispose(); bmp = null; }
+            if (handle.IsAllocated) handle.Free();
+            base.Dispose(disposing);
+        }
+    }
+
+    // Oscil·loscopi de 4 canals + Wave RAM (32 mostres de 4 bits)
+    public class ApuScopeCanvas : Panel
+    {
+        private readonly float[] ch1 = new float[Apu.ScopeSamples];
+        private readonly float[] ch2 = new float[Apu.ScopeSamples];
+        private readonly float[] ch3 = new float[Apu.ScopeSamples];
+        private readonly float[] ch4 = new float[Apu.ScopeSamples];
+        private readonly byte[] waveRam = new byte[16];
+        private ApuChannelInfo info;
+
+        public bool StabilizeTrigger = true;
+
+        private readonly Font fontTitle = new Font("Consolas", 9.5f, FontStyle.Bold);
+        private readonly Font fontSmall = new Font("Consolas", 8.5f, FontStyle.Regular);
+        private readonly SolidBrush bgBrush = new SolidBrush(Color.FromArgb(18, 20, 24));
+        private readonly SolidBrush boxBrush = new SolidBrush(Color.FromArgb(26, 29, 36));
+        private readonly SolidBrush textBrush = new SolidBrush(Color.FromArgb(220, 225, 232));
+        private readonly SolidBrush mutedBrush = new SolidBrush(Color.FromArgb(130, 138, 150));
+        private readonly Pen borderPen = new Pen(Color.FromArgb(52, 58, 70));
+        private readonly Pen zeroPen = new Pen(Color.FromArgb(46, 52, 62));
+
+        public ApuScopeCanvas()
+        {
+            this.SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.Opaque, true);
+            this.UpdateStyles();
+            this.Dock = DockStyle.Fill;
+        }
+
+        public void UpdateFromApu(Apu apu)
+        {
+            apu.CopyScopeSnapshot(ch1, ch2, ch3, ch4, waveRam, out info);
+            this.Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            int w = this.ClientSize.Width;
+            int h = this.ClientSize.Height;
+            g.FillRectangle(bgBrush, 0, 0, w, h);
+
+            if (w < 200 || h < 200) return;
+
+            int pad = 10;
+            int waveH = 112;
+            int gridH = Math.Max(140, h - waveH - pad * 3);
+            int cellW = (w - pad * 3) / 2;
+            int cellH = (gridH - pad) / 2;
+
+            string[] dutyStr = new string[] { "12.5%", "25%", "50%", "75%" };
+            string[] wVolStr = new string[] { "0%", "100%", "50%", "25%" };
+
+            DrawScopeBox(g, new Rectangle(pad, pad, cellW, cellH), ch1, Color.FromArgb(120, 225, 130),
+                string.Format("CH1 Pulse+Sweep  [{0}]", info.Ch1On ? "ON" : "off"),
+                string.Format("{0:F0} Hz | Duty {1} | Vol {2}/15", info.Ch1On ? info.Ch1Hz : 0, dutyStr[info.Ch1Duty & 3], info.Ch1Vol),
+                info.Ch1On, true);
+
+            DrawScopeBox(g, new Rectangle(pad * 2 + cellW, pad, cellW, cellH), ch2, Color.FromArgb(80, 200, 250),
+                string.Format("CH2 Pulse  [{0}]", info.Ch2On ? "ON" : "off"),
+                string.Format("{0:F0} Hz | Duty {1} | Vol {2}/15", info.Ch2On ? info.Ch2Hz : 0, dutyStr[info.Ch2Duty & 3], info.Ch2Vol),
+                info.Ch2On, true);
+
+            DrawScopeBox(g, new Rectangle(pad, pad * 2 + cellH, cellW, cellH), ch3, Color.FromArgb(250, 195, 70),
+                string.Format("CH3 Wave RAM  [{0}]", info.Ch3On ? "ON" : "off"),
+                string.Format("{0:F0} Hz | Sortida {1}", info.Ch3On ? info.Ch3Hz : 0, wVolStr[info.Ch3VolCode & 3]),
+                info.Ch3On, true);
+
+            DrawScopeBox(g, new Rectangle(pad * 2 + cellW, pad * 2 + cellH, cellW, cellH), ch4, Color.FromArgb(235, 110, 210),
+                string.Format("CH4 Noise LFSR  [{0}]", info.Ch4On ? "ON" : "off"),
+                string.Format("Mode {0}-bit | Vol {1}/15", info.Ch4Width7 ? 7 : 15, info.Ch4Vol),
+                info.Ch4On, false);
+
+            // Wave RAM bar chart (32 mostres de 4 bits)
+            Rectangle waveRect = new Rectangle(pad, pad * 2 + gridH, w - pad * 2, waveH);
+            DrawWaveRamBox(g, waveRect);
+        }
+
+        private void DrawScopeBox(Graphics g, Rectangle rect, float[] data, Color traceColor, string title, string sub, bool active, bool allowTrigger)
+        {
+            g.FillRectangle(boxBrush, rect);
+            g.DrawRectangle(borderPen, rect);
+
+            g.DrawString(title, fontTitle, active ? textBrush : mutedBrush, rect.X + 8, rect.Y + 6);
+            g.DrawString(sub, fontSmall, mutedBrush, rect.X + 8, rect.Y + 23);
+
+            int plotTop = rect.Y + 42;
+            int plotH = Math.Max(20, rect.Height - 50);
+            int plotLeft = rect.X + 8;
+            int plotW = Math.Max(20, rect.Width - 16);
+            float midY = plotTop + plotH * 0.5f;
+
+            g.DrawLine(zeroPen, plotLeft, midY, plotLeft + plotW, midY);
+
+            int start = 0;
+            const int drawLen = 128;
+            if (StabilizeTrigger && allowTrigger && active)
+            {
+                for (int i = 0; i < Apu.ScopeSamples - drawLen - 1; i++)
+                {
+                    if (data[i] <= 0f && data[i + 1] > 0f) { start = i; break; }
+                }
+            }
+
+            PointF[] pts = new PointF[drawLen];
+            float amp = (plotH * 0.44f);
+            for (int i = 0; i < drawLen; i++)
+            {
+                float x = plotLeft + (i * (float)plotW / (drawLen - 1));
+                float v = data[start + i];
+                if (v > 1f) v = 1f; else if (v < -1f) v = -1f;
+                pts[i] = new PointF(x, midY - v * amp);
+            }
+
+            using (Pen p = new Pen(active ? traceColor : Color.FromArgb(75, traceColor), active ? 1.8f : 1.0f))
+            {
+                g.DrawLines(p, pts);
+            }
+        }
+
+        private void DrawWaveRamBox(Graphics g, Rectangle rect)
+        {
+            g.FillRectangle(boxBrush, rect);
+            g.DrawRectangle(borderPen, rect);
+
+            string hdr = string.Format("Wave RAM (0xFF30-0xFF3F) · 32 mostres 4-bit   |   NR52:{0}  NR50:L{1}/R{2}  NR51:${3:X2}",
+                info.Power ? "ON" : "OFF", info.MasterVolL, info.MasterVolR, info.Panning);
+            g.DrawString(hdr, fontTitle, textBrush, rect.X + 8, rect.Y + 6);
+
+            int left = rect.X + 10;
+            int top = rect.Y + 28;
+            int plotW = Math.Max(64, rect.Width - 20);
+            int plotH = Math.Max(24, rect.Height - 52);
+            float barW = plotW / 32.0f;
+
+            using (SolidBrush barBrush = new SolidBrush(Color.FromArgb(250, 195, 70)))
+            {
+                for (int i = 0; i < 32; i++)
+                {
+                    byte b = waveRam[i >> 1];
+                    int nib = ((i & 1) == 0) ? (b >> 4) : (b & 0x0F);
+                    float bh = (nib / 15.0f) * plotH;
+                    if (bh < 2f) bh = 2f;
+                    g.FillRectangle(barBrush, left + i * barW + 1, top + plotH - bh, Math.Max(2f, barW - 2f), bh);
+                }
+            }
+
+            StringBuilder hex = new StringBuilder(48);
+            for (int i = 0; i < 16; i++)
+            {
+                if (i > 0) hex.Append(' ');
+                hex.Append(waveRam[i].ToString("X2"));
+            }
+            g.DrawString(hex.ToString(), fontSmall, mutedBrush, rect.X + 10, rect.Bottom - 18);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                fontTitle.Dispose(); fontSmall.Dispose();
+                bgBrush.Dispose(); boxBrush.Dispose(); textBrush.Dispose(); mutedBrush.Dispose();
+                borderPen.Dispose(); zeroPen.Dispose();
+            }
             base.Dispose(disposing);
         }
     }
@@ -2315,11 +2928,11 @@ namespace GbDmgV5
 }
 
 # --- Inicialitzacio DPI i rellotge ---
-try { [GbDmgV5.NativeMethods]::SetProcessDPIAware() | Out-Null } catch {}
+try { [GbDmgV6Dev.NativeMethods]::SetProcessDPIAware() | Out-Null } catch {}
 [System.Windows.Forms.Application]::EnableVisualStyles()
-[GbDmgV5.NativeMethods]::timeBeginPeriod(1) | Out-Null
+[GbDmgV6Dev.NativeMethods]::timeBeginPeriod(1) | Out-Null
 
-# --- Paletes de color (RGB 24-bit positius, 100% compatible amb PS 5.1 i 7+) ---
+# --- Paletes de color (RGB 24-bit positius) ---
 $palettes = @(
     @{ Name = "DMG Verd Classic"; Colors = @(0xE0F8D0, 0x88C070, 0x346856, 0x081820) },
     @{ Name = "Game Boy Pocket";  Colors = @(0xE0E0E0, 0xA8A8A8, 0x545454, 0x101010) },
@@ -2327,15 +2940,44 @@ $palettes = @(
     @{ Name = "Blanc i Negre";    Colors = @(0xFFFFFF, 0xAAAAAA, 0x555555, 0x000000) }
 )
 
-$script:audio = New-Object GbDmgV5.WaveOutPlayer
-$script:gamepad = New-Object GbDmgV5.XInputReader
-$script:emu = New-Object GbDmgV5.Emulator($script:audio)
-$script:canvas = New-Object GbDmgV5.GbCanvas
-$script:runner = New-Object GbDmgV5.EmulatorRunner($script:emu, $script:canvas, $script:audio, $script:gamepad)
+$script:audio = New-Object GbDmgV6Dev.WaveOutPlayer
+$script:gamepad = New-Object GbDmgV6Dev.XInputReader
+$script:emu = New-Object GbDmgV6Dev.Emulator($script:audio)
+$script:canvas = New-Object GbDmgV6Dev.GbCanvas
+$script:runner = New-Object GbDmgV6Dev.EmulatorRunner($script:emu, $script:canvas, $script:audio, $script:gamepad)
 $script:currentRomPath = ""
 $script:stateSlot = 1
 $script:baseStatusText = "Arrossega una ROM .gb o ves a Arxiu -> Obrir ROM"
 $script:toastUntil = [DateTime]::MinValue
+$script:isShuttingDown = $false
+
+# Referencies a les finestres Dev (creades sota demanda)
+$script:vramForm = $null
+$script:vramTilesCanvas = $null
+$script:tilemapCanvas = $null
+$script:vramRegLabel = $null
+$script:vramHoverLabel = $null
+$script:chkVramBgp = $null
+$script:cmbMapSel = $null
+$script:cmbAddrSel = $null
+$script:chkDevBg = $null
+$script:chkDevWin = $null
+$script:chkDevObj = $null
+
+$script:serialForm = $null
+$script:serialBox = $null
+$script:serialInfoLabel = $null
+$script:chkSerialHex = $null
+$script:chkSerialAutoScroll = $null
+$script:lastSerialBytes = -1
+$script:lastSerialHexMode = $false
+
+$script:scopeForm = $null
+$script:scopeCanvas = $null
+$script:chkScopeCh1 = $null
+$script:chkScopeCh2 = $null
+$script:chkScopeCh3 = $null
+$script:chkScopeCh4 = $null
 
 function Show-StatusToast([string]$text, [int]$seconds = 2) {
     $statusLabel.Text = $text
@@ -2414,6 +3056,7 @@ function Load-GbRom([string]$path) {
         $bytes = [System.IO.File]::ReadAllBytes($path)
         $script:emu.LoadRom($bytes)
         $script:currentRomPath = $path
+        $script:lastSerialBytes = -1
         $savPath = [System.IO.Path]::ChangeExtension($path, ".sav")
         $savMsg = ""
         if ($script:emu.HasBattery -and (Test-Path -LiteralPath $savPath)) {
@@ -2421,7 +3064,7 @@ function Load-GbRom([string]$path) {
             $savMsg = " (.sav carregat)"
         }
         $script:runner.Paused = $false
-        $form.Text = "Game Boy DMG - $($script:emu.RomTitle)"
+        $form.Text = "Game Boy DMG [Dev] - $($script:emu.RomTitle)"
         $script:baseStatusText = "$($script:emu.RomTitle) [$($script:emu.MbcName)]"
         if ($savMsg) { Show-StatusToast "$($script:baseStatusText)$savMsg" 3 }
         else { $statusLabel.Text = $script:baseStatusText }
@@ -2431,9 +3074,376 @@ function Load-GbRom([string]$path) {
     }
 }
 
-# --- Interficie WinForms ---
+# --- Sincronitzacio de capes PPU i canals APU entre menu principal i finestres Dev ---
+function Sync-PpuLayerChecks {
+    $miLayerBg.Checked = $script:emu.LayerBg
+    $miLayerWin.Checked = $script:emu.LayerWin
+    $miLayerObj.Checked = $script:emu.LayerObj
+    if ($null -ne $script:chkDevBg)  { $script:chkDevBg.Checked  = $script:emu.LayerBg }
+    if ($null -ne $script:chkDevWin) { $script:chkDevWin.Checked = $script:emu.LayerWin }
+    if ($null -ne $script:chkDevObj) { $script:chkDevObj.Checked = $script:emu.LayerObj }
+}
+
+function Sync-ApuChannelChecks {
+    $miCh1.Checked = $script:emu.Audio.EnableCh1
+    $miCh2.Checked = $script:emu.Audio.EnableCh2
+    $miCh3.Checked = $script:emu.Audio.EnableCh3
+    $miCh4.Checked = $script:emu.Audio.EnableCh4
+    if ($null -ne $script:chkScopeCh1) { $script:chkScopeCh1.Checked = $script:emu.Audio.EnableCh1 }
+    if ($null -ne $script:chkScopeCh2) { $script:chkScopeCh2.Checked = $script:emu.Audio.EnableCh2 }
+    if ($null -ne $script:chkScopeCh3) { $script:chkScopeCh3.Checked = $script:emu.Audio.EnableCh3 }
+    if ($null -ne $script:chkScopeCh4) { $script:chkScopeCh4.Checked = $script:emu.Audio.EnableCh4 }
+}
+
+# ==============================================================================
+# FINESTRES DEV (FASE 1)
+# ==============================================================================
+
+function Show-VramViewer {
+    if ($null -eq $script:vramForm -or $script:vramForm.IsDisposed) {
+        $bgDark = [System.Drawing.Color]::FromArgb(24, 26, 32)
+        $fgLight = [System.Drawing.Color]::Gainsboro
+        $monoFont = New-Object System.Drawing.Font("Consolas", 9)
+
+        $vf = New-Object System.Windows.Forms.Form
+        $vf.Text = "Dev - Visor VRAM i Tilemaps"
+        $vf.ClientSize = New-Object System.Drawing.Size(808, 636)
+        $vf.FormBorderStyle = "FixedDialog"
+        $vf.MaximizeBox = $false
+        $vf.StartPosition = "Manual"
+        $vf.Location = New-Object System.Drawing.Point(([Math]::Max(20, $form.Right + 10)), ([Math]::Max(20, $form.Top)))
+        $vf.BackColor = $bgDark
+        $vf.ForeColor = $fgLight
+
+        # Barra superior: Capes i selectors
+        $topPanel = New-Object System.Windows.Forms.Panel
+        $topPanel.Location = New-Object System.Drawing.Point(10, 8)
+        $topPanel.Size = New-Object System.Drawing.Size(788, 64)
+        $topPanel.BackColor = [System.Drawing.Color]::FromArgb(32, 35, 43)
+
+        $lblLayers = New-Object System.Windows.Forms.Label
+        $lblLayers.Text = "Capes PPU:"
+        $lblLayers.Location = New-Object System.Drawing.Point(8, 10)
+        $lblLayers.AutoSize = $true
+
+        $chkBg = New-Object System.Windows.Forms.CheckBox
+        $chkBg.Text = "Background"
+        $chkBg.Location = New-Object System.Drawing.Point(86, 8)
+        $chkBg.AutoSize = $true
+        $chkBg.Checked = $script:emu.LayerBg
+        $chkBg.Add_Click({ $script:emu.LayerBg = $chkBg.Checked; Sync-PpuLayerChecks })
+
+        $chkWin = New-Object System.Windows.Forms.CheckBox
+        $chkWin.Text = "Window"
+        $chkWin.Location = New-Object System.Drawing.Point(180, 8)
+        $chkWin.AutoSize = $true
+        $chkWin.Checked = $script:emu.LayerWin
+        $chkWin.Add_Click({ $script:emu.LayerWin = $chkWin.Checked; Sync-PpuLayerChecks })
+
+        $chkObj = New-Object System.Windows.Forms.CheckBox
+        $chkObj.Text = "Sprites (OBJ)"
+        $chkObj.Location = New-Object System.Drawing.Point(254, 8)
+        $chkObj.AutoSize = $true
+        $chkObj.Checked = $script:emu.LayerObj
+        $chkObj.Add_Click({ $script:emu.LayerObj = $chkObj.Checked; Sync-PpuLayerChecks })
+
+        $chkBgp = New-Object System.Windows.Forms.CheckBox
+        $chkBgp.Text = "Paleta BGP a Tiles"
+        $chkBgp.Location = New-Object System.Drawing.Point(368, 8)
+        $chkBgp.AutoSize = $true
+        $chkBgp.Checked = $false
+
+        $chkVp = New-Object System.Windows.Forms.CheckBox
+        $chkVp.Text = "Viewport SCX/SCY"
+        $chkVp.Location = New-Object System.Drawing.Point(515, 8)
+        $chkVp.AutoSize = $true
+        $chkVp.Checked = $true
+
+        $chkGrid = New-Object System.Windows.Forms.CheckBox
+        $chkGrid.Text = "Graella"
+        $chkGrid.Location = New-Object System.Drawing.Point(665, 8)
+        $chkGrid.AutoSize = $true
+        $chkGrid.Checked = $true
+
+        $lblMap = New-Object System.Windows.Forms.Label
+        $lblMap.Text = "Tilemap:"
+        $lblMap.Location = New-Object System.Drawing.Point(8, 37)
+        $lblMap.AutoSize = $true
+
+        $cmbMap = New-Object System.Windows.Forms.ComboBox
+        $cmbMap.DropDownStyle = "DropDownList"
+        $cmbMap.Location = New-Object System.Drawing.Point(68, 34)
+        $cmbMap.Size = New-Object System.Drawing.Size(130, 24)
+        $cmbMap.Items.AddRange(@("Auto (BG LCDC)", "Mapa 0x9800", "Mapa 0x9C00"))
+        $cmbMap.SelectedIndex = 0
+
+        $lblAddr = New-Object System.Windows.Forms.Label
+        $lblAddr.Text = "Dades Tiles:"
+        $lblAddr.Location = New-Object System.Drawing.Point(210, 37)
+        $lblAddr.AutoSize = $true
+
+        $cmbAddr = New-Object System.Windows.Forms.ComboBox
+        $cmbAddr.DropDownStyle = "DropDownList"
+        $cmbAddr.Location = New-Object System.Drawing.Point(295, 34)
+        $cmbAddr.Size = New-Object System.Drawing.Size(150, 24)
+        $cmbAddr.Items.AddRange(@("Auto (LCDC bit 4)", "0x8000 (Unsigned)", "0x8800 (Signed)"))
+        $cmbAddr.SelectedIndex = 0
+
+        $topPanel.Controls.AddRange(@($lblLayers, $chkBg, $chkWin, $chkObj, $chkBgp, $chkVp, $chkGrid, $lblMap, $cmbMap, $lblAddr, $cmbAddr))
+
+        # Titols dels panells
+        $lblTilesTitle = New-Object System.Windows.Forms.Label
+        $lblTilesTitle.Text = "VRAM Tiles (0x8000-0x97FF · 384 tiles 2x)"
+        $lblTilesTitle.Location = New-Object System.Drawing.Point(10, 78)
+        $lblTilesTitle.AutoSize = $true
+        $lblTilesTitle.ForeColor = [System.Drawing.Color]::FromArgb(136, 192, 112)
+
+        $lblMapTitle = New-Object System.Windows.Forms.Label
+        $lblMapTitle.Text = "Tilemap 256x256 (2x · vermell = pantalla 160x144)"
+        $lblMapTitle.Location = New-Object System.Drawing.Point(284, 78)
+        $lblMapTitle.AutoSize = $true
+        $lblMapTitle.ForeColor = [System.Drawing.Color]::FromArgb(136, 192, 112)
+
+        # Canvases C# natius
+        $tilesC = New-Object GbDmgV6Dev.VramTilesCanvas
+        $tilesC.Location = New-Object System.Drawing.Point(10, 98)
+
+        $mapC = New-Object GbDmgV6Dev.TilemapCanvas
+        $mapC.Location = New-Object System.Drawing.Point(284, 98)
+
+        $chkVp.Add_CheckedChanged({ $mapC.ShowViewport = $chkVp.Checked; $mapC.Invalidate() })
+        $chkGrid.Add_CheckedChanged({
+            $tilesC.ShowGrid = $chkGrid.Checked; $tilesC.Invalidate()
+            $mapC.ShowGrid = $chkGrid.Checked; $mapC.Invalidate()
+        })
+
+        # Registres PPU sota el visor de tiles
+        $regLbl = New-Object System.Windows.Forms.Label
+        $regLbl.Location = New-Object System.Drawing.Point(10, 490)
+        $regLbl.Size = New-Object System.Drawing.Size(262, 116)
+        $regLbl.Font = $monoFont
+        $regLbl.ForeColor = [System.Drawing.Color]::FromArgb(200, 215, 225)
+        $regLbl.BackColor = [System.Drawing.Color]::FromArgb(30, 33, 40)
+        $regLbl.Padding = New-Object System.Windows.Forms.Padding(6)
+        $regLbl.Text = "Registres PPU..."
+
+        # Barra inferior d'inspeccio en passar el ratoli
+        $hoverLbl = New-Object System.Windows.Forms.Label
+        $hoverLbl.Location = New-Object System.Drawing.Point(10, 612)
+        $hoverLbl.Size = New-Object System.Drawing.Size(788, 20)
+        $hoverLbl.Font = $monoFont
+        $hoverLbl.ForeColor = [System.Drawing.Color]::Cyan
+        $hoverLbl.Text = "Passa el ratoli sobre un tile o el tilemap per inspeccionar adreces."
+
+        $tilesC.Add_MouseMove({
+            param($s, $e)
+            $tx = [int]([Math]::Floor($e.X / 16))
+            $ty = [int]([Math]::Floor($e.Y / 16))
+            if ($tx -ge 0 -and $tx -lt 16 -and $ty -ge 0 -and $ty -lt 24) {
+                $s.HoverTileX = $tx; $s.HoverTileY = $ty
+                $idx = $ty * 16 + $tx
+                $addr = 0x8000 + ($idx * 16)
+                $blk = [int]([Math]::Floor($idx / 128))
+                $idInBlk = $idx % 128
+                $hoverLbl.Text = ('VRAM Tile #{0:D3} (Bloc {1} ID=${2:X2})  Adreca=${3:X4}..${4:X4}' -f $idx, $blk, $idInBlk, $addr, ($addr + 15))
+                $s.Invalidate()
+            }
+        })
+        $tilesC.Add_MouseLeave({ param($s, $e) $s.HoverTileX = -1; $s.HoverTileY = -1; $s.Invalidate() })
+
+        $mapC.Add_MouseMove({
+            param($s, $e)
+            $tx = [int]([Math]::Floor($e.X / 16))
+            $ty = [int]([Math]::Floor($e.Y / 16))
+            if ($tx -ge 0 -and $tx -lt 32 -and $ty -ge 0 -and $ty -lt 32) {
+                $s.HoverTileX = $tx; $s.HoverTileY = $ty
+                $hoverLbl.Text = $script:emu.GetTilemapHoverInfo($tx, $ty, $cmbMap.SelectedIndex, $cmbAddr.SelectedIndex)
+                $s.Invalidate()
+            }
+        })
+        $mapC.Add_MouseLeave({ param($s, $e) $s.HoverTileX = -1; $s.HoverTileY = -1; $s.Invalidate() })
+
+        $vf.Controls.AddRange(@($topPanel, $lblTilesTitle, $lblMapTitle, $tilesC, $mapC, $regLbl, $hoverLbl))
+
+        $vf.Add_FormClosing({
+            param($s, $e)
+            if (-not $script:isShuttingDown) {
+                $e.Cancel = $true
+                $s.Hide()
+            }
+        })
+
+        $script:vramForm = $vf
+        $script:vramTilesCanvas = $tilesC
+        $script:tilemapCanvas = $mapC
+        $script:vramRegLabel = $regLbl
+        $script:vramHoverLabel = $hoverLbl
+        $script:chkVramBgp = $chkBgp
+        $script:cmbMapSel = $cmbMap
+        $script:cmbAddrSel = $cmbAddr
+        $script:chkDevBg = $chkBg
+        $script:chkDevWin = $chkWin
+        $script:chkDevObj = $chkObj
+    }
+
+    Sync-PpuLayerChecks
+    $script:vramForm.Show()
+    $script:vramForm.BringToFront()
+}
+
+function Show-SerialConsole {
+    if ($null -eq $script:serialForm -or $script:serialForm.IsDisposed) {
+        $bgDark = [System.Drawing.Color]::FromArgb(20, 22, 27)
+        $sf = New-Object System.Windows.Forms.Form
+        $sf.Text = "Dev - Consola Port Serie (0xFF01 SB / 0xFF02 SC)"
+        $sf.ClientSize = New-Object System.Drawing.Size(540, 380)
+        $sf.MinimumSize = New-Object System.Drawing.Size(420, 240)
+        $sf.StartPosition = "Manual"
+        $sf.Location = New-Object System.Drawing.Point(([Math]::Max(20, $form.Left + 40)), ([Math]::Max(20, $form.Top + 60)))
+        $sf.BackColor = $bgDark
+        $sf.ForeColor = [System.Drawing.Color]::Gainsboro
+
+        $topBar = New-Object System.Windows.Forms.Panel
+        $topBar.Dock = "Top"
+        $topBar.Height = 36
+        $topBar.BackColor = [System.Drawing.Color]::FromArgb(32, 35, 43)
+
+        $chkHex = New-Object System.Windows.Forms.CheckBox
+        $chkHex.Text = "Mode HEX"
+        $chkHex.Location = New-Object System.Drawing.Point(10, 8)
+        $chkHex.AutoSize = $true
+
+        $chkAuto = New-Object System.Windows.Forms.CheckBox
+        $chkAuto.Text = "Auto-scroll"
+        $chkAuto.Location = New-Object System.Drawing.Point(105, 8)
+        $chkAuto.AutoSize = $true
+        $chkAuto.Checked = $true
+
+        $btnCopy = New-Object System.Windows.Forms.Button
+        $btnCopy.Text = "Copiar"
+        $btnCopy.Location = New-Object System.Drawing.Point(210, 5)
+        $btnCopy.Size = New-Object System.Drawing.Size(70, 25)
+        $btnCopy.FlatStyle = "Flat"
+
+        $btnClear = New-Object System.Windows.Forms.Button
+        $btnClear.Text = "Netejar"
+        $btnClear.Location = New-Object System.Drawing.Point(288, 5)
+        $btnClear.Size = New-Object System.Drawing.Size(72, 25)
+        $btnClear.FlatStyle = "Flat"
+
+        $lblInfo = New-Object System.Windows.Forms.Label
+        $lblInfo.Text = "0 bytes"
+        $lblInfo.Location = New-Object System.Drawing.Point(372, 10)
+        $lblInfo.AutoSize = $true
+        $lblInfo.ForeColor = [System.Drawing.Color]::FromArgb(150, 165, 180)
+
+        $topBar.Controls.AddRange(@($chkHex, $chkAuto, $btnCopy, $btnClear, $lblInfo))
+
+        $tb = New-Object System.Windows.Forms.TextBox
+        $tb.Dock = "Fill"
+        $tb.Multiline = $true
+        $tb.ReadOnly = $true
+        $tb.ScrollBars = "Both"
+        $tb.WordWrap = $false
+        $tb.Font = New-Object System.Drawing.Font("Consolas", 10)
+        $tb.BackColor = [System.Drawing.Color]::FromArgb(14, 16, 20)
+        $tb.ForeColor = [System.Drawing.Color]::FromArgb(136, 224, 128)
+        $tb.BorderStyle = "None"
+
+        $btnCopy.Add_Click({
+            if ($tb.Text.Length -gt 0) { [System.Windows.Forms.Clipboard]::SetText($tb.Text) }
+        })
+        $btnClear.Add_Click({
+            $script:emu.ClearSerialLog()
+            $script:lastSerialBytes = -1
+            $tb.Text = ""
+        })
+        $chkHex.Add_CheckedChanged({ $script:lastSerialBytes = -1 })
+
+        $sf.Controls.Add($tb)
+        $sf.Controls.Add($topBar)
+
+        $sf.Add_FormClosing({
+            param($s, $e)
+            if (-not $script:isShuttingDown) {
+                $e.Cancel = $true
+                $s.Hide()
+            }
+        })
+
+        $script:serialForm = $sf
+        $script:serialBox = $tb
+        $script:serialInfoLabel = $lblInfo
+        $script:chkSerialHex = $chkHex
+        $script:chkSerialAutoScroll = $chkAuto
+    }
+
+    $script:lastSerialBytes = -1
+    $script:serialForm.Show()
+    $script:serialForm.BringToFront()
+}
+
+function Show-ApuScope {
+    if ($null -eq $script:scopeForm -or $script:scopeForm.IsDisposed) {
+        $af = New-Object System.Windows.Forms.Form
+        $af.Text = "Dev - Oscil·loscopi APU (4 Canals + Wave RAM)"
+        $af.ClientSize = New-Object System.Drawing.Size(700, 480)
+        $af.MinimumSize = New-Object System.Drawing.Size(540, 380)
+        $af.StartPosition = "Manual"
+        $af.Location = New-Object System.Drawing.Point(([Math]::Max(20, $form.Left + 80)), ([Math]::Max(20, $form.Top + 100)))
+        $af.BackColor = [System.Drawing.Color]::FromArgb(18, 20, 24)
+        $af.ForeColor = [System.Drawing.Color]::Gainsboro
+
+        $topBar = New-Object System.Windows.Forms.Panel
+        $topBar.Dock = "Top"
+        $topBar.Height = 34
+        $topBar.BackColor = [System.Drawing.Color]::FromArgb(30, 33, 41)
+
+        $c1 = New-Object System.Windows.Forms.CheckBox; $c1.Text = "CH1 Pulse+Sw"; $c1.Location = New-Object System.Drawing.Point(10, 7);  $c1.AutoSize = $true; $c1.Checked = $script:emu.Audio.EnableCh1
+        $c2 = New-Object System.Windows.Forms.CheckBox; $c2.Text = "CH2 Pulse";    $c2.Location = New-Object System.Drawing.Point(130, 7); $c2.AutoSize = $true; $c2.Checked = $script:emu.Audio.EnableCh2
+        $c3 = New-Object System.Windows.Forms.CheckBox; $c3.Text = "CH3 Wave";     $c3.Location = New-Object System.Drawing.Point(225, 7); $c3.AutoSize = $true; $c3.Checked = $script:emu.Audio.EnableCh3
+        $c4 = New-Object System.Windows.Forms.CheckBox; $c4.Text = "CH4 Noise";    $c4.Location = New-Object System.Drawing.Point(315, 7); $c4.AutoSize = $true; $c4.Checked = $script:emu.Audio.EnableCh4
+        $cTr = New-Object System.Windows.Forms.CheckBox; $cTr.Text = "Trigger estable"; $cTr.Location = New-Object System.Drawing.Point(420, 7); $cTr.AutoSize = $true; $cTr.Checked = $true
+
+        $c1.Add_Click({ $script:emu.Audio.EnableCh1 = $c1.Checked; Sync-ApuChannelChecks })
+        $c2.Add_Click({ $script:emu.Audio.EnableCh2 = $c2.Checked; Sync-ApuChannelChecks })
+        $c3.Add_Click({ $script:emu.Audio.EnableCh3 = $c3.Checked; Sync-ApuChannelChecks })
+        $c4.Add_Click({ $script:emu.Audio.EnableCh4 = $c4.Checked; Sync-ApuChannelChecks })
+
+        $topBar.Controls.AddRange(@($c1, $c2, $c3, $c4, $cTr))
+
+        $sc = New-Object GbDmgV6Dev.ApuScopeCanvas
+        $cTr.Add_CheckedChanged({ $sc.StabilizeTrigger = $cTr.Checked })
+
+        $af.Controls.Add($sc)
+        $af.Controls.Add($topBar)
+
+        $af.Add_FormClosing({
+            param($s, $e)
+            if (-not $script:isShuttingDown) {
+                $e.Cancel = $true
+                $s.Hide()
+                $script:emu.Audio.ScopeCaptureEnabled = $false
+            }
+        })
+
+        $script:scopeForm = $af
+        $script:scopeCanvas = $sc
+        $script:chkScopeCh1 = $c1
+        $script:chkScopeCh2 = $c2
+        $script:chkScopeCh3 = $c3
+        $script:chkScopeCh4 = $c4
+    }
+
+    Sync-ApuChannelChecks
+    $script:emu.Audio.ScopeCaptureEnabled = $true
+    $script:scopeForm.Show()
+    $script:scopeForm.BringToFront()
+}
+
+# --- Interficie principal WinForms ---
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "Game Boy DMG - PowerShell"
+$form.Text = "Game Boy DMG [Dev] - PowerShell"
 $form.MinimumSize = New-Object System.Drawing.Size(340, 360)
 $form.StartPosition = "CenterScreen"
 $form.BackColor = [System.Drawing.Color]::Black
@@ -2507,6 +3517,26 @@ for ($i = 0; $i -lt $palettes.Count; $i++) {
     $mPal.DropDownItems.Add($item) | Out-Null
 }
 
+# Nou menu Dev (Fase 1)
+$mDev = New-Object System.Windows.Forms.ToolStripMenuItem("&Dev")
+$miDevVram = New-Object System.Windows.Forms.ToolStripMenuItem("Visor VRAM i Tilemaps")
+$miDevVram.ShortcutKeys = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D1
+$miDevSerial = New-Object System.Windows.Forms.ToolStripMenuItem("Consola Port Serie (0xFF01/02)")
+$miDevSerial.ShortcutKeys = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D2
+$miDevScope = New-Object System.Windows.Forms.ToolStripMenuItem("Oscil·loscopi APU (4 Canals)")
+$miDevScope.ShortcutKeys = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D3
+$miLayerBg  = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Background");    $miLayerBg.Checked = $true
+$miLayerWin = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Window");        $miLayerWin.Checked = $true
+$miLayerObj = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Sprites (OBJ)"); $miLayerObj.Checked = $true
+$miDevAll = New-Object System.Windows.Forms.ToolStripMenuItem("Obrir totes les eines Dev")
+$mDev.DropDownItems.AddRange(@(
+    $miDevVram, $miDevSerial, $miDevScope,
+    (New-Object System.Windows.Forms.ToolStripSeparator),
+    $miLayerBg, $miLayerWin, $miLayerObj,
+    (New-Object System.Windows.Forms.ToolStripSeparator),
+    $miDevAll
+))
+
 $mCtrl = New-Object System.Windows.Forms.ToolStripMenuItem("&Controls")
 $miSwapAB = New-Object System.Windows.Forms.ToolStripMenuItem("Comandament estil Nintendo (B=A, A=B)")
 $miSwapAB.Checked = $false
@@ -2538,14 +3568,19 @@ Save States i Bateria:
   1 - 5           : Triar ranura (.st1 - .st5)
   Partides (.sav) : Auto-desat i carrega automatica
 
+Eines Dev (Fase 1):
+  Ctrl+1          : Visor VRAM, Tilemaps i capes PPU
+  Ctrl+2          : Consola Port Serie (tests Blargg / printf)
+  Ctrl+3          : Oscil·loscopi APU 4 Canals + Wave RAM
+
 Video i Audio:
   F1-F4 Paletes | F5 LCD | F6 Enter | F7 VSync | F8 Suau
   M Silenci     | + / - Volum
 "@
-    [System.Windows.Forms.MessageBox]::Show($msg, "Controls Game Boy DMG", "OK", "Information") | Out-Null
+    [System.Windows.Forms.MessageBox]::Show($msg, "Controls Game Boy DMG [Dev]", "OK", "Information") | Out-Null
 })
 
-$menuStrip.Items.AddRange(@($mFile, $mVideo, $mAudio, $mPal, $mCtrl))
+$menuStrip.Items.AddRange(@($mFile, $mVideo, $mAudio, $mPal, $mDev, $mCtrl))
 $form.MainMenuStrip = $menuStrip
 
 # Barra d'estat (tema fosc amb alt contrast)
@@ -2587,14 +3622,22 @@ $miSmooth.Add_Click({ Toggle-Smooth })
 $miMute.Add_Click({ Toggle-Mute })
 $miVolUp.Add_Click({ Adjust-Volume 0.1 })
 $miVolDown.Add_Click({ Adjust-Volume -0.1 })
-$miCh1.Add_Click({ $script:emu.Audio.EnableCh1 = -not $script:emu.Audio.EnableCh1; $miCh1.Checked = $script:emu.Audio.EnableCh1 })
-$miCh2.Add_Click({ $script:emu.Audio.EnableCh2 = -not $script:emu.Audio.EnableCh2; $miCh2.Checked = $script:emu.Audio.EnableCh2 })
-$miCh3.Add_Click({ $script:emu.Audio.EnableCh3 = -not $script:emu.Audio.EnableCh3; $miCh3.Checked = $script:emu.Audio.EnableCh3 })
-$miCh4.Add_Click({ $script:emu.Audio.EnableCh4 = -not $script:emu.Audio.EnableCh4; $miCh4.Checked = $script:emu.Audio.EnableCh4 })
+$miCh1.Add_Click({ $script:emu.Audio.EnableCh1 = -not $script:emu.Audio.EnableCh1; Sync-ApuChannelChecks })
+$miCh2.Add_Click({ $script:emu.Audio.EnableCh2 = -not $script:emu.Audio.EnableCh2; Sync-ApuChannelChecks })
+$miCh3.Add_Click({ $script:emu.Audio.EnableCh3 = -not $script:emu.Audio.EnableCh3; Sync-ApuChannelChecks })
+$miCh4.Add_Click({ $script:emu.Audio.EnableCh4 = -not $script:emu.Audio.EnableCh4; Sync-ApuChannelChecks })
 $miTestTone.Add_Click({ $script:audio.PlayTestTone() })
 $miAudioDiag.Add_Click({
     [System.Windows.Forms.MessageBox]::Show($script:emu.Audio.GetDiagnosticText(), "Diagnostic d'audio", "OK", "Information") | Out-Null
 })
+
+$miDevVram.Add_Click({ Show-VramViewer })
+$miDevSerial.Add_Click({ Show-SerialConsole })
+$miDevScope.Add_Click({ Show-ApuScope })
+$miLayerBg.Add_Click({ $script:emu.LayerBg = -not $script:emu.LayerBg; Sync-PpuLayerChecks })
+$miLayerWin.Add_Click({ $script:emu.LayerWin = -not $script:emu.LayerWin; Sync-PpuLayerChecks })
+$miLayerObj.Add_Click({ $script:emu.LayerObj = -not $script:emu.LayerObj; Sync-PpuLayerChecks })
+$miDevAll.Add_Click({ Show-VramViewer; Show-SerialConsole; Show-ApuScope })
 
 $miOpen.Add_Click({
     $ofd = New-Object System.Windows.Forms.OpenFileDialog
@@ -2637,6 +3680,7 @@ $keyMap = @{
 
 $form.Add_KeyDown({
     param($s, $e)
+    if ($e.Control) { return } # Deixa que el MenuStrip gestioni Ctrl+O, Ctrl+1..3
     if ($keyMap.ContainsKey($e.KeyCode)) {
         $script:emu.SetKey($keyMap[$e.KeyCode], $true)
         $e.SuppressKeyPress = $true
@@ -2682,13 +3726,61 @@ $form.Add_KeyUp({
     }
 })
 
+# Timer de refresc d'eines Dev (~20 Hz nomes quan alguna finestra Dev es visible)
+$devTimer = New-Object System.Windows.Forms.Timer
+$devTimer.Interval = 50
+$devTimer.Add_Tick({
+    if ($null -ne $script:vramForm -and -not $script:vramForm.IsDisposed -and $script:vramForm.Visible) {
+        $script:emu.RenderVramTiles($script:vramTilesCanvas.Pixels, $script:chkVramBgp.Checked)
+        $script:vramTilesCanvas.Invalidate()
+
+        [byte]$oScx = 0; [byte]$oScy = 0; [uint16]$oMapBase = 0
+        $script:emu.RenderTilemap($script:tilemapCanvas.Pixels, $script:cmbMapSel.SelectedIndex, $script:cmbAddrSel.SelectedIndex, [ref]$oScx, [ref]$oScy, [ref]$oMapBase)
+        $script:tilemapCanvas.Scx = $oScx
+        $script:tilemapCanvas.Scy = $oScy
+        $script:tilemapCanvas.Invalidate()
+
+        $ppu = $script:emu.GetPpuSnapshot()
+        $lcdOn = if (($ppu.Lcdc -band 0x80) -ne 0) { "ON" } else { "OFF" }
+        $sprH  = if (($ppu.Lcdc -band 0x04) -ne 0) { "8x16" } else { "8x8" }
+        $script:vramRegLabel.Text = (
+            "LCDC:${0:X2} ({1} {2}) STAT:${3:X2}`r`n" +
+            "SCX :${4:X2} ({4,3})  SCY :${5:X2} ({5,3})`r`n" +
+            "LY  :${6:X2} ({6,3})  LYC :${7:X2} ({7,3})`r`n" +
+            "WX  :${8:X2} ({8,3})  WY  :${9:X2} ({9,3})`r`n" +
+            "BGP :${10:X2} OBP0:${11:X2} OBP1:${12:X2}`r`n" +
+            "Mapa actiu: ${13:X4}"
+        ) -f $ppu.Lcdc, $lcdOn, $sprH, $ppu.Stat, $ppu.Scx, $ppu.Scy, $ppu.Ly, $ppu.Lyc, $ppu.Wx, $ppu.Wy, $ppu.Bgp, $ppu.Obp0, $ppu.Obp1, $oMapBase
+    }
+
+    if ($null -ne $script:serialForm -and -not $script:serialForm.IsDisposed -and $script:serialForm.Visible) {
+        $total = $script:emu.GetSerialTotalBytes()
+        $hexMode = $script:chkSerialHex.Checked
+        if ($total -ne $script:lastSerialBytes -or $hexMode -ne $script:lastSerialHexMode) {
+            [byte]$oSb = 0; [byte]$oSc = 0
+            $txt = $script:emu.GetSerialOutput($hexMode, [ref]$oSb, [ref]$oSc)
+            $script:serialBox.Text = $txt
+            if ($script:chkSerialAutoScroll.Checked -and $txt.Length -gt 0) {
+                $script:serialBox.SelectionStart = $txt.Length
+                $script:serialBox.ScrollToCaret()
+            }
+            $script:serialInfoLabel.Text = ("{0} bytes | SB:${1:X2} SC:${2:X2}" -f $total, $oSb, $oSc)
+            $script:lastSerialBytes = $total
+            $script:lastSerialHexMode = $hexMode
+        }
+    }
+
+    if ($null -ne $script:scopeForm -and -not $script:scopeForm.IsDisposed -and $script:scopeForm.Visible) {
+        $script:scopeCanvas.UpdateFromApu($script:emu.Audio)
+    }
+})
+
+# Timer lleuger per barra d'estat i auto-desat .sav
 $uiTimer = New-Object System.Windows.Forms.Timer
 $uiTimer.Interval = 500
 $uiTimer.Add_Tick({
-    # Auto-desat de RAM amb bateria (.sav) en calent
     Save-BatteryRam $true
 
-    # Restaura el text base de la barra d'estat quan caduca el missatge temporal
     if ($script:toastUntil -ne [DateTime]::MinValue -and [DateTime]::Now -ge $script:toastUntil) {
         $script:toastUntil = [DateTime]::MinValue
         $statusLabel.Text = $script:baseStatusText
@@ -2723,18 +3815,25 @@ $form.Add_Shown({
     if ($RomPath) { Load-GbRom $RomPath }
     $script:runner.Start()
     $uiTimer.Start()
+    $devTimer.Start()
 })
 
 $form.Add_FormClosing({
+    $script:isShuttingDown = $true
+    $devTimer.Stop()
     $uiTimer.Stop()
     $script:runner.Stop()
     Save-BatteryRam $false
+
+    if ($null -ne $script:vramForm -and -not $script:vramForm.IsDisposed) { $script:vramForm.Close(); $script:vramForm.Dispose() }
+    if ($null -ne $script:serialForm -and -not $script:serialForm.IsDisposed) { $script:serialForm.Close(); $script:serialForm.Dispose() }
+    if ($null -ne $script:scopeForm -and -not $script:scopeForm.IsDisposed) { $script:scopeForm.Close(); $script:scopeForm.Dispose() }
 })
 
 $form.Add_FormClosed({
     $script:audio.Dispose()
     $script:canvas.Dispose()
-    [GbDmgV5.NativeMethods]::timeEndPeriod(1) | Out-Null
+    [GbDmgV6Dev.NativeMethods]::timeEndPeriod(1) | Out-Null
 })
 
 [void]$form.ShowDialog()
