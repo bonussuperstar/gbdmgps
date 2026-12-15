@@ -13,6 +13,10 @@
 *.st[0-9]
 *.state
 
+# Cheats i simbols locals (Fase 3)
+*.cht
+*.sym
+
 # Configuracio local de l'usuari
 GameBoyDMG_config.json
 
