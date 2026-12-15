@@ -1,7 +1,9 @@
 ﻿// core/Emulator.Sgb.cs - GbCgbV9Dev
-// Subsistema Super Game Boy: protocol P1 (0xFF00), marcs 256x224, MASK_EN i paletes SGB
+// Subsistema Super Game Boy: protocol P1 (0xFF00), marcs 256x224, MASK_EN, paletes i diagnostic
 // Codi creat per Gemini
 using System;
+using System.Collections.Generic;
+using System.Text;
 
 namespace GbCgbV9Dev
 {
@@ -16,7 +18,7 @@ namespace GbCgbV9Dev
         private bool sgbHasBorder = false;
         private bool sgbHasCustomPal = false;
 
-        // Recepció de paquets via 0xFF00 (P14=0 -> bit 0, P15=0 -> bit 1, 0x00 -> RESET)
+        // Recepcio de paquets via 0xFF00 (P14=0 -> bit 0, P15=0 -> bit 1, 0x00 -> RESET)
         private byte sgbPrevP1 = 0x30;
         private bool sgbTransferActive = false;
         private int sgbBitIdx = 0;
@@ -24,6 +26,18 @@ namespace GbCgbV9Dev
         private readonly byte[] sgbCmdBuf = new byte[112]; // Fins a 7 paquets x 16 bytes
         private int sgbCurPkt = 0;
         private int sgbTotalPkts = 0;
+
+        // Comptadors i registre de diagnostic
+        private int sgbResetCount = 0;
+        private int sgbPktCount = 0;
+        private int sgbCmdCount = 0;
+        private int sgbVramTrnCount = 0;
+        private readonly List<string> sgbDiagLog = new List<string>();
+
+        // Transferencia VRAM diferida fins al seguent VBlank complet
+        private int sgbPendingTrnCmd = 0;
+        private byte sgbPendingTrnArg = 0;
+        private int sgbPendingTrnFrames = 0;
 
         // MLT_REQ (deteccio SGB i multijugador)
         private int sgbPlayerCount = 1;
@@ -63,6 +77,16 @@ namespace GbCgbV9Dev
             sgbCurPkt = 0;
             sgbTotalPkts = 0;
 
+            sgbResetCount = 0;
+            sgbPktCount = 0;
+            sgbCmdCount = 0;
+            sgbVramTrnCount = 0;
+            sgbDiagLog.Clear();
+
+            sgbPendingTrnCmd = 0;
+            sgbPendingTrnArg = 0;
+            sgbPendingTrnFrames = 0;
+
             sgbPlayerCount = 1;
             sgbCurPlayer = 0;
             sgbMaskMode = 0;
@@ -74,13 +98,12 @@ namespace GbCgbV9Dev
             Array.Clear(sgbBorderMap, 0, sgbBorderMap.Length);
             Array.Clear(sgbBorderPalRam, 0, sgbBorderPalRam.Length);
             Array.Clear(sgbBorderPalArgb, 0, sgbBorderPalArgb.Length);
-            Array.Clear(sgbBorderArgb, 0, sgbBorderArgb.Length);
+            lock (frameLock) { Array.Clear(sgbBorderArgb, 0, sgbBorderArgb.Length); }
             Array.Clear(sgbPalRgb555, 0, sgbPalRgb555.Length);
             Array.Clear(sgbPalData, 0, sgbPalData.Length);
             Array.Clear(sgbAtfData, 0, sgbAtfData.Length);
             Array.Clear(sgbAttrMap, 0, sgbAttrMap.Length);
 
-            // Inicialitza les 4 paletes SGB amb la paleta DMG actual com a base
             for (int p = 0; p < 4; p++)
                 for (int c = 0; c < 4; c++)
                     sgbPalArgb[p * 4 + c] = palette[c];
@@ -127,6 +150,7 @@ namespace GbCgbV9Dev
             if (sel == 0x00)
             {
                 // Pols RESET (P14=LOW, P15=LOW): inicia un paquet de 16 bytes
+                sgbResetCount++;
                 sgbTransferActive = true;
                 sgbBitIdx = 0;
                 Array.Clear(sgbPkt, 0, 16);
@@ -147,6 +171,7 @@ namespace GbCgbV9Dev
                 {
                     // Bit 129: Stop bit -> tanca el paquet actual
                     sgbTransferActive = false;
+                    sgbPktCount++;
 
                     if (sgbCurPkt == 0)
                     {
@@ -168,10 +193,68 @@ namespace GbCgbV9Dev
                 return;
             }
 
-            // Fora de transferencia: flanc ascendent de P15 (0 -> 1) rota l'ID de jugador per a MLT_REQ
-            if (sgbPlayerCount > 1 && (prev & 0x20) == 0 && sel == 0x30)
+            // Flanc ascendent de P15 (0 -> 1, tant 0x10->0x20 com 0x10->0x30) rota l'ID de jugador
+            if (sgbPlayerCount > 1 && (prev & 0x20) == 0 && (sel & 0x20) != 0)
             {
                 sgbCurPlayer = (sgbCurPlayer + 1) % sgbPlayerCount;
+            }
+        }
+
+        // ================= TRANSFERENCIES VRAM DIFERIDES A VBLANK =================
+
+        private void QueueSgbVramTransfer(int cmd, byte arg)
+        {
+            if (sgbPendingTrnCmd != 0) CompleteSgbVramTransfer();
+            sgbPendingTrnCmd = cmd;
+            sgbPendingTrnArg = arg;
+            sgbPendingTrnFrames = ((lcdc & 0x80) == 0 || ly == 0 || ly >= 144) ? 1 : 2;
+        }
+
+        private void OnSgbVBlank()
+        {
+            if (!sgbMode || sgbPendingTrnCmd == 0) return;
+            if (--sgbPendingTrnFrames <= 0)
+            {
+                CompleteSgbVramTransfer();
+            }
+        }
+
+        private void CompleteSgbVramTransfer()
+        {
+            int cmd = sgbPendingTrnCmd;
+            byte arg = sgbPendingTrnArg;
+            sgbPendingTrnCmd = 0;
+            sgbPendingTrnArg = 0;
+            sgbPendingTrnFrames = 0;
+
+            byte[] data = CaptureSgbVramTransfer();
+            sgbVramTrnCount++;
+            int nz = 0;
+            for (int i = 0; i < data.Length; i++) if (data[i] != 0) nz++;
+            AppendSgbLog(string.Format("  -> VRAM_TRN cmd=${0:X2} arg=${1:X2} nonZero={2}/4096 (LY={3})", cmd, arg, nz, ly));
+
+            switch (cmd)
+            {
+                case 0x0B: // PAL_TRN
+                    Buffer.BlockCopy(data, 0, sgbPalData, 0, 4096);
+                    break;
+                case 0x13: // CHR_TRN (tiles del marc)
+                    if ((arg & 2) == 0)
+                    {
+                        int dstOff = ((arg & 1) != 0) ? 4096 : 0;
+                        Buffer.BlockCopy(data, 0, sgbBorderTiles, dstOff, 4096);
+                        if (sgbHasBorder) RebuildSgbBorder();
+                    }
+                    break;
+                case 0x14: // PCT_TRN (tilemap 32x28 + 4 paletes del marc)
+                    Buffer.BlockCopy(data, 0, sgbBorderMap, 0, 1792);
+                    Buffer.BlockCopy(data, 0x800, sgbBorderPalRam, 0, 128);
+                    sgbHasBorder = true;
+                    RebuildSgbBorder();
+                    break;
+                case 0x15: // ATTR_TRN (45 ATFs)
+                    Buffer.BlockCopy(data, 0, sgbAtfData, 0, 4050);
+                    break;
             }
         }
 
@@ -212,6 +295,9 @@ namespace GbCgbV9Dev
         private void ExecuteSgbCommand()
         {
             int cmd = (sgbCmdBuf[0] >> 3) & 0x1F;
+            sgbCmdCount++;
+            LogSgbCmd(cmd);
+
             switch (cmd)
             {
                 case 0x00: ApplySgbPalPair(0, 1); break; // PAL01
@@ -224,42 +310,16 @@ namespace GbCgbV9Dev
                 case 0x07: ApplySgbAttrChr(); break;     // ATTR_CHR
                 case 0x0A: ApplySgbPalSet(); break;      // PAL_SET
                 case 0x0B:                               // PAL_TRN
-                {
-                    byte[] data = CaptureSgbVramTransfer();
-                    Buffer.BlockCopy(data, 0, sgbPalData, 0, 4096);
+                case 0x13:                               // CHR_TRN
+                case 0x14:                               // PCT_TRN
+                case 0x15:                               // ATTR_TRN
+                    QueueSgbVramTransfer(cmd, sgbCmdBuf[1]);
                     break;
-                }
                 case 0x11:                               // MLT_REQ
                 {
                     int req = sgbCmdBuf[1] & 3;
                     sgbPlayerCount = (req == 3) ? 4 : ((req == 1) ? 2 : 1);
                     sgbCurPlayer = 0;
-                    break;
-                }
-                case 0x13:                               // CHR_TRN (tiles del marc)
-                {
-                    if ((sgbCmdBuf[1] & 2) == 0) // Nomes BG tiles (bit 1 = 0)
-                    {
-                        byte[] data = CaptureSgbVramTransfer();
-                        int dstOff = ((sgbCmdBuf[1] & 1) != 0) ? 4096 : 0;
-                        Buffer.BlockCopy(data, 0, sgbBorderTiles, dstOff, 4096);
-                        if (sgbHasBorder) RebuildSgbBorder();
-                    }
-                    break;
-                }
-                case 0x14:                               // PCT_TRN (tilemap 32x28 + 4 paletes del marc)
-                {
-                    byte[] data = CaptureSgbVramTransfer();
-                    Buffer.BlockCopy(data, 0, sgbBorderMap, 0, 1792);
-                    Buffer.BlockCopy(data, 0x800, sgbBorderPalRam, 0, 128);
-                    sgbHasBorder = true;
-                    RebuildSgbBorder();
-                    break;
-                }
-                case 0x15:                               // ATTR_TRN (45 ATFs)
-                {
-                    byte[] data = CaptureSgbVramTransfer();
-                    Buffer.BlockCopy(data, 0, sgbAtfData, 0, 4050);
                     break;
                 }
                 case 0x16:                               // ATTR_SET
@@ -309,7 +369,6 @@ namespace GbCgbV9Dev
                     sgbPalRgb555[p * 4 + c] = col;
                 }
             }
-            // El color 0 es compartit i pren sempre el valor de la paleta 0
             ushort sharedC0 = sgbPalRgb555[0];
             sgbPalRgb555[4] = sharedC0; sgbPalRgb555[8] = sharedC0; sgbPalRgb555[12] = sharedC0;
             sgbHasCustomPal = true;
@@ -427,6 +486,7 @@ namespace GbCgbV9Dev
                 sgbBorderPalArgb[i] = Rgb555ToArgb(c15, CgbColorCorrection);
             }
 
+            int[] tmp = new int[256 * 224];
             int backdrop = sgbBorderPalArgb[0];
             for (int ty = 0; ty < 28; ty++)
             {
@@ -463,24 +523,26 @@ namespace GbCgbV9Dev
                             bool inGb = inGbY && (px >= 48 && px < 208);
 
                             if (ci == 0)
-                                sgbBorderArgb[dstRow + c] = inGb ? 0 : backdrop; // 0 = transparent dins la finestra GB
+                                tmp[dstRow + c] = inGb ? 0 : backdrop;
                             else
-                                sgbBorderArgb[dstRow + c] = sgbBorderPalArgb[palIdx * 16 + ci];
+                                tmp[dstRow + c] = sgbBorderPalArgb[palIdx * 16 + ci];
                         }
                     }
                 }
+            }
+
+            lock (frameLock)
+            {
+                Buffer.BlockCopy(tmp, 0, sgbBorderArgb, 0, tmp.Length * 4);
             }
         }
 
         public void CopySgbDisplayBuffer(int[] dst256x224, bool blend)
         {
-            // 1. Copia el marc complet (256x224)
-            Buffer.BlockCopy(sgbBorderArgb, 0, dst256x224, 0, 256 * 224 * 4);
-
-            // 2. Insereix la pantalla de Game Boy (160x144) centrada a (48, 40)
-            //    respectant els pixels no transparents del marc que hi puguin sobreposar-se
             lock (frameLock)
             {
+                Buffer.BlockCopy(sgbBorderArgb, 0, dst256x224, 0, 256 * 224 * 4);
+
                 int maskFill = (sgbMaskMode == 2)
                     ? unchecked((int)0xFF000000)
                     : ((sgbHasCustomPal && UseSgbPalettes) ? sgbPalArgb[0] : palette[0]);
@@ -492,7 +554,7 @@ namespace GbCgbV9Dev
 
                     for (int x = 0; x < 160; x++)
                     {
-                        if (dst256x224[dstRow + x] != 0) continue; // Pixel del marc per sobre
+                        if (dst256x224[dstRow + x] != 0) continue;
 
                         int pxColor;
                         if (sgbMaskMode == 1)
@@ -515,6 +577,59 @@ namespace GbCgbV9Dev
                         dst256x224[dstRow + x] = pxColor;
                     }
                 }
+            }
+        }
+
+        // ================= DIAGNOSTIC DE PAQUETS SGB =================
+
+        private static string GetSgbCmdName(int cmd)
+        {
+            switch (cmd)
+            {
+                case 0x00: return "PAL01";    case 0x01: return "PAL23";
+                case 0x02: return "PAL03";    case 0x03: return "PAL12";
+                case 0x04: return "ATTR_BLK"; case 0x05: return "ATTR_LIN";
+                case 0x06: return "ATTR_DIV"; case 0x07: return "ATTR_CHR";
+                case 0x08: return "SOUND";    case 0x09: return "SOU_TRN";
+                case 0x0A: return "PAL_SET";  case 0x0B: return "PAL_TRN";
+                case 0x0E: return "DATA_SND"; case 0x0F: return "DATA_TRN";
+                case 0x11: return "MLT_REQ";  case 0x12: return "JUMP";
+                case 0x13: return "CHR_TRN";  case 0x14: return "PCT_TRN";
+                case 0x15: return "ATTR_TRN"; case 0x16: return "ATTR_SET";
+                case 0x17: return "MASK_EN";  case 0x19: return "PAL_PRI";
+                default: return string.Format("CMD_{0:X2}", cmd);
+            }
+        }
+
+        private void AppendSgbLog(string line)
+        {
+            if (sgbDiagLog.Count >= 40) sgbDiagLog.RemoveAt(0);
+            sgbDiagLog.Add(line);
+        }
+
+        private void LogSgbCmd(int cmd)
+        {
+            AppendSgbLog(string.Format("#{0:D2} {1,-8} (len={2}) b1=${3:X2} b2=${4:X2} b3=${5:X2} b4=${6:X2}",
+                sgbCmdCount, GetSgbCmdName(cmd), sgbTotalPkts, sgbCmdBuf[1], sgbCmdBuf[2], sgbCmdBuf[3], sgbCmdBuf[4]));
+        }
+
+        public string GetSgbDiagnosticText()
+        {
+            lock (emuLock)
+            {
+                StringBuilder sb = new StringBuilder();
+                sb.AppendFormat("ROM: {0} | 0x0146=${1:X2} | 0x0143=${2:X2} | 0x014B=${3:X2}\r\n",
+                    RomTitle, rom.Length > 0x0146 ? rom[0x0146] : 0,
+                    rom.Length > 0x0143 ? rom[0x0143] : 0, rom.Length > 0x014B ? rom[0x014B] : 0);
+                sb.AppendFormat("Modes: cgbMode={0} | sgbMode={1} | ShowSgbBorder={2}\r\n", cgbMode, sgbMode, ShowSgbBorder);
+                sb.AppendFormat("Estat: HasBorder={0} | Visible={1} | Mask={2} | Players={3} (Cur={4})\r\n",
+                    sgbHasBorder, IsSgbBorderVisible, sgbMaskMode, sgbPlayerCount, sgbCurPlayer);
+                sb.AppendFormat("Comptadors: Resets={0} | Paquets={1} | Comandes={2} | VRAM_TRN={3}\r\n\r\n",
+                    sgbResetCount, sgbPktCount, sgbCmdCount, sgbVramTrnCount);
+                sb.AppendLine("--- Ultimes comandes SGB ---");
+                if (sgbDiagLog.Count == 0) sb.AppendLine("(Cap comanda SGB rebuda)");
+                else for (int i = 0; i < sgbDiagLog.Count; i++) sb.AppendLine(sgbDiagLog[i]);
+                return sb.ToString();
             }
         }
     }

@@ -1,5 +1,5 @@
 ﻿// core/Emulator.SaveState.cs - GbCgbV9Dev
-// Save States binaris GBST v3 (DMG + CGB + RTC) retrocompatibles amb v1 i v2
+// Save States binaris GBST v4 (DMG + SGB + CGB + RTC) retrocompatibles amb v1, v2 i v3
 // Codi creat per Gemini
 using System;
 using System.IO;
@@ -17,9 +17,9 @@ namespace GbCgbV9Dev
                 using (MemoryStream ms = new MemoryStream())
                 using (BinaryWriter w = new BinaryWriter(ms))
                 {
-                    // Capcalera GBST versio 3
+                    // Capcalera GBST versio 4
                     w.Write((byte)'G'); w.Write((byte)'B'); w.Write((byte)'S'); w.Write((byte)'T');
-                    w.Write((int)3);
+                    w.Write((int)4);
                     w.Write(romHash);
 
                     // Bloc v1: CPU, primers 8 KB VRAM/WRAM, ERAM, OAM, HRAM, IO, MBC, Timers, PPU, APU
@@ -63,6 +63,38 @@ namespace GbCgbV9Dev
                     w.Write(rtcLatchS); w.Write(rtcLatchM); w.Write(rtcLatchH); w.Write(rtcLatchDl); w.Write(rtcLatchDh);
                     w.Write(rtcLastLatchWrite); w.Write(rtcBaseUnixSec);
 
+                    // Bloc v4: Estat Super Game Boy (marc 256x224, paletes, atributs i protocol)
+                    w.Write(sgbMode);
+                    w.Write(sgbHasBorder);
+                    w.Write(sgbHasCustomPal);
+                    w.Write(sgbPrevP1);
+                    w.Write(sgbTransferActive);
+                    w.Write(sgbBitIdx);
+                    w.Write(sgbPkt);
+                    w.Write(sgbCmdBuf);
+                    w.Write(sgbCurPkt);
+                    w.Write(sgbTotalPkts);
+                    w.Write(sgbPendingTrnCmd);
+                    w.Write(sgbPendingTrnArg);
+                    w.Write(sgbPendingTrnFrames);
+                    w.Write(sgbPlayerCount);
+                    w.Write(sgbCurPlayer);
+                    w.Write(sgbMaskMode);
+
+                    lock (frameLock)
+                    {
+                        for (int i = 0; i < sgbFrozenFrame.Length; i++) w.Write(sgbFrozenFrame[i]);
+                    }
+
+                    w.Write(sgbBorderTiles);
+                    w.Write(sgbBorderMap);
+                    w.Write(sgbBorderPalRam);
+
+                    for (int i = 0; i < sgbPalRgb555.Length; i++) w.Write(sgbPalRgb555[i]);
+                    w.Write(sgbPalData);
+                    w.Write(sgbAtfData);
+                    w.Write(sgbAttrMap);
+
                     w.Flush();
                     return ms.ToArray();
                 }
@@ -85,7 +117,7 @@ namespace GbCgbV9Dev
                         throw new InvalidDataException("Capcalera de Save State desconeguda.");
 
                     int ver = r.ReadInt32();
-                    if (ver < 1 || ver > 3)
+                    if (ver < 1 || ver > 4)
                         throw new InvalidDataException("Versio de Save State no compatible.");
 
                     if (r.ReadUInt32() != romHash)
@@ -128,6 +160,8 @@ namespace GbCgbV9Dev
                             int px = r.ReadInt32();
                             frontBuffer[i] = prevFrontBuffer[i] = backBuffer[i] = px;
                         }
+                        Array.Clear(frontLcdShade, 0, frontLcdShade.Length);
+                        Array.Clear(backLcdShade, 0, backLcdShade.Length);
                     }
 
                     Audio.LoadState(r);
@@ -164,6 +198,62 @@ namespace GbCgbV9Dev
                     {
                         cgbMode = false;
                         ResetCgbHardware();
+                    }
+
+                    if (ver >= 4)
+                    {
+                        sgbMode = r.ReadBoolean();
+                        sgbHasBorder = r.ReadBoolean();
+                        sgbHasCustomPal = r.ReadBoolean();
+                        sgbPrevP1 = r.ReadByte();
+                        sgbTransferActive = r.ReadBoolean();
+                        sgbBitIdx = r.ReadInt32();
+                        Buffer.BlockCopy(r.ReadBytes(sgbPkt.Length), 0, sgbPkt, 0, sgbPkt.Length);
+                        Buffer.BlockCopy(r.ReadBytes(sgbCmdBuf.Length), 0, sgbCmdBuf, 0, sgbCmdBuf.Length);
+                        sgbCurPkt = r.ReadInt32();
+                        sgbTotalPkts = r.ReadInt32();
+                        sgbPendingTrnCmd = r.ReadInt32();
+                        sgbPendingTrnArg = r.ReadByte();
+                        sgbPendingTrnFrames = r.ReadInt32();
+                        sgbPlayerCount = r.ReadInt32();
+                        sgbCurPlayer = r.ReadInt32();
+                        sgbMaskMode = r.ReadInt32();
+
+                        lock (frameLock)
+                        {
+                            for (int i = 0; i < sgbFrozenFrame.Length; i++)
+                                sgbFrozenFrame[i] = r.ReadInt32();
+                        }
+
+                        Buffer.BlockCopy(r.ReadBytes(sgbBorderTiles.Length), 0, sgbBorderTiles, 0, sgbBorderTiles.Length);
+                        Buffer.BlockCopy(r.ReadBytes(sgbBorderMap.Length), 0, sgbBorderMap, 0, sgbBorderMap.Length);
+                        Buffer.BlockCopy(r.ReadBytes(sgbBorderPalRam.Length), 0, sgbBorderPalRam, 0, sgbBorderPalRam.Length);
+
+                        for (int i = 0; i < sgbPalRgb555.Length; i++)
+                            sgbPalRgb555[i] = r.ReadUInt16();
+
+                        Buffer.BlockCopy(r.ReadBytes(sgbPalData.Length), 0, sgbPalData, 0, sgbPalData.Length);
+                        Buffer.BlockCopy(r.ReadBytes(sgbAtfData.Length), 0, sgbAtfData, 0, sgbAtfData.Length);
+                        Buffer.BlockCopy(r.ReadBytes(sgbAttrMap.Length), 0, sgbAttrMap, 0, sgbAttrMap.Length);
+
+                        if (sgbHasCustomPal)
+                        {
+                            for (int i = 0; i < 16; i++)
+                                sgbPalArgb[i] = Rgb555ToArgb(sgbPalRgb555[i], CgbColorCorrection);
+                        }
+                        else
+                        {
+                            for (int p = 0; p < 4; p++)
+                                for (int c = 0; c < 4; c++)
+                                    sgbPalArgb[p * 4 + c] = palette[c];
+                        }
+
+                        if (sgbHasBorder) RebuildSgbBorder();
+                        else { lock (frameLock) { Array.Clear(sgbBorderArgb, 0, sgbBorderArgb.Length); } }
+                    }
+                    else
+                    {
+                        ResetSgbHardware();
                     }
 
                     BreakTriggered = false;

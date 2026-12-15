@@ -1,5 +1,5 @@
 ﻿// core/Emulator.Core.cs - GbCgbV9Dev
-// Bus 64 KB (DMG + CGB), MBC0-5 + RTC, Timers, Port Serie, Joypad, ROM i RunFrame
+// Bus 64 KB (DMG + SGB + CGB), MBC0-5 + RTC, Timers, Port Serie, Joypad, ROM i RunFrame
 // Codi creat per Gemini
 using System;
 using System.Collections.Generic;
@@ -18,7 +18,7 @@ namespace GbCgbV9Dev
 
         private static readonly int[] TimerPeriods = { 1024, 16, 64, 256 };
 
-        // Memòria ampliada per a CGB: 16 KB VRAM (2 bancs) i 32 KB WRAM (8 bancs)
+        // Memoria ampliada per a CGB: 16 KB VRAM (2 bancs) i 32 KB WRAM (8 bancs)
         private byte[] rom = new byte[0x8000];
         private byte[] vram = new byte[0x4000];
         private byte[] eram = new byte[0x2000];
@@ -66,6 +66,7 @@ namespace GbCgbV9Dev
             RomTitle = "";
             MbcName = "NONE";
             ResetCgbHardware();
+            ResetSgbHardware();
             ClearAllBuffers();
         }
 
@@ -151,7 +152,7 @@ namespace GbCgbV9Dev
                 romHash = ComputeHash(data);
                 romBanks = Math.Max(2, rom.Length / 0x4000);
 
-                // Deteccio Game Boy Color (0x0143: 0x80 hibrid, 0xC0 nomes CGB)
+                // Deteccio Game Boy Color (0x0143) i Super Game Boy (0x0146)
                 byte cgbFlag = rom[0x0143];
                 cartCgbOnly = (cgbFlag == 0xC0);
                 cartSupportsCgb = (cgbFlag == 0x80 || cgbFlag == 0xC0);
@@ -274,7 +275,7 @@ namespace GbCgbV9Dev
             }
             else
             {
-                // Estat post-Boot ROM oficial de Game Boy DMG (A = 0x01)
+                // Estat post-Boot ROM oficial de Game Boy DMG / SGB (A = 0x01)
                 A = 0x01; F = 0xB0; B = 0x00; C = 0x13;
                 D = 0x00; E = 0xD8; H = 0x01; L = 0x4D;
             }
@@ -401,8 +402,11 @@ namespace GbCgbV9Dev
                     }
                     if ((lcdc & 0x80) == 0 && ++lcdOffFrames >= 3)
                     {
-                        int c0 = cgbMode ? unchecked((int)0xFFFFFFFF) : palette[0];
+                        int c0 = cgbMode
+                            ? unchecked((int)0xFFFFFFFF)
+                            : ((sgbMode && UseSgbPalettes && sgbHasCustomPal) ? sgbPalArgb[0] : palette[0]);
                         for (int i = 0; i < backBuffer.Length; i++) backBuffer[i] = c0;
+                        Array.Clear(backLcdShade, 0, backLcdShade.Length);
                         CommitFrame();
                     }
                 }
@@ -549,7 +553,7 @@ namespace GbCgbV9Dev
             switch (addr)
             {
                 case 0xFF00:
-                if (sgbMode && joySelect == 0x30) return ReadSgbJoypadId();
+                    if (sgbMode && joySelect == 0x30) return ReadSgbJoypadId();
                     SyncInput();
                     byte res = (byte)(0xC0 | joySelect | 0x0F);
                     if ((joySelect & 0x10) == 0) res &= (byte)(0xF0 | (joyDir & 0x0F));
@@ -585,7 +589,10 @@ namespace GbCgbV9Dev
 
             switch (addr)
             {
-                case 0xFF00: joySelect = (byte)(val & 0x30); break;
+                case 0xFF00:
+                    if (sgbMode) WriteSgbJoypad(val);
+                    joySelect = (byte)(val & 0x30);
+                    break;
                 case 0xFF01: serialSb = val; break;
                 case 0xFF02:
                     serialSc = (byte)(val & 0x81);

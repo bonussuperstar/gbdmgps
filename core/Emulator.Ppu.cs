@@ -134,6 +134,7 @@ namespace GbCgbV9Dev
                         ppuMode = 1;
                         ifReg |= 0x01;
                         CommitFrame();
+                        OnSgbVBlank();
                         vblankReached = true;
                         UpdateStatIrq();
                     }
