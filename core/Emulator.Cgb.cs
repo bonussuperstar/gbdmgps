@@ -1,7 +1,8 @@
 ﻿// core/Emulator.Cgb.cs - GbCgbV9Dev
-// Subsistema Game Boy Color: VBK, SVBK, KEY1, GDMA/HDMA, CRAM RGB555 i MBC3 RTC
+// Subsistema Game Boy Color: VBK, SVBK, KEY1, GDMA/HDMA, CRAM RGB555 i MBC3 RTC (.sav 48B)
 // Codi creat per Gemini
 using System;
+using System.IO;
 
 namespace GbCgbV9Dev
 {
@@ -45,6 +46,16 @@ namespace GbCgbV9Dev
         public bool IsDoubleSpeed { get { return doubleSpeed; } }
         public bool CartSupportsCgb { get { return cartSupportsCgb; } }
 
+        // Cert per a cartutxos MBC3 amb rellotge (0x0F: RTC+BAT, 0x10: RTC+RAM+BAT)
+        public bool HasRtc
+        {
+            get
+            {
+                return romLoaded && mbcType == 3 && rom != null && rom.Length > 0x0147 &&
+                       (rom[0x0147] == 0x0F || rom[0x0147] == 0x10);
+            }
+        }
+
         private void ResetCgbHardware()
         {
             doubleSpeed = false;
@@ -60,7 +71,6 @@ namespace GbCgbV9Dev
             bcps = 0;
             ocps = 0;
 
-            // En CGB, la Boot ROM deixa BG CRAM en blanc (0xFF) i OBJ CRAM indeterminat/zero
             for (int i = 0; i < 64; i++)
             {
                 bgPalRam[i] = 0xFF;
@@ -68,7 +78,6 @@ namespace GbCgbV9Dev
             }
             RebuildCgbPaletteCaches();
 
-            // Inicialitza RTC a l'hora actual
             rtcS = 0; rtcM = 0; rtcH = 0; rtcDl = 0; rtcDh = 0;
             rtcLastLatchWrite = 0xFF;
             rtcBaseUnixSec = GetUnixSeconds();
@@ -124,7 +133,6 @@ namespace GbCgbV9Dev
             }
             else
             {
-                // Matriu de correccio per aproximar la pantalla TFT reflectiva de la GBC
                 r = (r5 * 26 + g5 * 4 + b5 * 2) * 255 / 992;
                 g = (g5 * 24 + b5 * 8) * 255 / 992;
                 b = (r5 * 6 + g5 * 4 + b5 * 22) * 255 / 992;
@@ -153,37 +161,26 @@ namespace GbCgbV9Dev
 
             switch (addr)
             {
-                case 0xFF4D: // KEY1
+                case 0xFF4D:
                     val = (byte)((doubleSpeed ? 0x80 : 0x00) | 0x7E | (speedSwitchArmed ? 1 : 0));
                     return true;
-                case 0xFF4F: // VBK
+                case 0xFF4F:
                     val = (byte)(0xFE | (vramBank & 1));
                     return true;
                 case 0xFF51: val = (byte)(hdmaSrc >> 8); return true;
                 case 0xFF52: val = (byte)(hdmaSrc & 0xF0); return true;
                 case 0xFF53: val = (byte)((hdmaDst >> 8) & 0x1F); return true;
                 case 0xFF54: val = (byte)(hdmaDst & 0xF0); return true;
-                case 0xFF55: // HDMA5
+                case 0xFF55:
                     if (hdmaActive) val = (byte)(hdmaRemain & 0x7F);
                     else val = (hdmaRemain == 0xFF) ? (byte)0xFF : (byte)(0x80 | (hdmaRemain & 0x7F));
                     return true;
-                case 0xFF68: // BCPS
-                    val = (byte)(bcps | 0x40);
-                    return true;
-                case 0xFF69: // BCPD
-                    val = bgPalRam[bcps & 0x3F];
-                    return true;
-                case 0xFF6A: // OCPS
-                    val = (byte)(ocps | 0x40);
-                    return true;
-                case 0xFF6B: // OCPD
-                    val = objPalRam[ocps & 0x3F];
-                    return true;
-                case 0xFF70: // SVBK
-                    val = (byte)(0xF8 | (wramBank & 7));
-                    return true;
-                default:
-                    return false;
+                case 0xFF68: val = (byte)(bcps | 0x40); return true;
+                case 0xFF69: val = bgPalRam[bcps & 0x3F]; return true;
+                case 0xFF6A: val = (byte)(ocps | 0x40); return true;
+                case 0xFF6B: val = objPalRam[ocps & 0x3F]; return true;
+                case 0xFF70: val = (byte)(0xF8 | (wramBank & 7)); return true;
+                default: return false;
             }
         }
 
@@ -193,10 +190,10 @@ namespace GbCgbV9Dev
 
             switch (addr)
             {
-                case 0xFF4D: // KEY1
+                case 0xFF4D:
                     speedSwitchArmed = (val & 1) != 0;
                     return true;
-                case 0xFF4F: // VBK
+                case 0xFF4F:
                     vramBank = val & 1;
                     return true;
                 case 0xFF51:
@@ -211,13 +208,13 @@ namespace GbCgbV9Dev
                 case 0xFF54:
                     hdmaDst = (ushort)((hdmaDst & 0x1F00) | (val & 0xF0));
                     return true;
-                case 0xFF55: // HDMA5 (Inici GDMA / HDMA o cancel·lacio)
+                case 0xFF55:
                     StartOrCancelHdma(val);
                     return true;
-                case 0xFF68: // BCPS
+                case 0xFF68:
                     bcps = (byte)(val & 0xBF);
                     return true;
-                case 0xFF69: // BCPD
+                case 0xFF69:
                 {
                     int idx = bcps & 0x3F;
                     bgPalRam[idx] = val;
@@ -227,10 +224,10 @@ namespace GbCgbV9Dev
                     if ((bcps & 0x80) != 0) bcps = (byte)((bcps & 0x80) | ((idx + 1) & 0x3F));
                     return true;
                 }
-                case 0xFF6A: // OCPS
+                case 0xFF6A:
                     ocps = (byte)(val & 0xBF);
                     return true;
-                case 0xFF6B: // OCPD
+                case 0xFF6B:
                 {
                     int idx = ocps & 0x3F;
                     objPalRam[idx] = val;
@@ -240,7 +237,7 @@ namespace GbCgbV9Dev
                     if ((ocps & 0x80) != 0) ocps = (byte)((ocps & 0x80) | ((idx + 1) & 0x3F));
                     return true;
                 }
-                case 0xFF70: // SVBK
+                case 0xFF70:
                     wramBank = val & 7;
                     return true;
                 default:
@@ -265,22 +262,15 @@ namespace GbCgbV9Dev
             bool isHdma = (val & 0x80) != 0;
             int blocks = val & 0x7F;
 
-            if (hdmaActive && !isHdma)
-            {
-                // Cancel·lar HDMA en curs
-                hdmaActive = false;
-                return;
-            }
+            if (hdmaActive && !isHdma) { hdmaActive = false; return; }
 
             if (!isHdma)
             {
-                // GDMA: copia immediata de (blocks + 1) * 16 bytes
                 int count = (blocks + 1) * 16;
                 int vBase = vramBank * 0x2000;
                 for (int i = 0; i < count; i++)
                 {
-                    byte b = ReadByte(hdmaSrc);
-                    vram[vBase + (hdmaDst & 0x1FFF)] = b;
+                    vram[vBase + (hdmaDst & 0x1FFF)] = ReadByte(hdmaSrc);
                     hdmaSrc++;
                     hdmaDst = (ushort)((hdmaDst + 1) & 0x1FFF);
                 }
@@ -289,7 +279,6 @@ namespace GbCgbV9Dev
             }
             else
             {
-                // HDMA: 16 bytes per cada HBlank (Mode 0) en linies visibles
                 hdmaRemain = blocks;
                 hdmaActive = true;
             }
@@ -302,44 +291,38 @@ namespace GbCgbV9Dev
             int vBase = vramBank * 0x2000;
             for (int i = 0; i < 16; i++)
             {
-                byte b = ReadByte(hdmaSrc);
-                vram[vBase + (hdmaDst & 0x1FFF)] = b;
+                vram[vBase + (hdmaDst & 0x1FFF)] = ReadByte(hdmaSrc);
                 hdmaSrc++;
                 hdmaDst = (ushort)((hdmaDst + 1) & 0x1FFF);
             }
 
-            if (hdmaRemain == 0)
-            {
-                hdmaActive = false;
-                hdmaRemain = 0xFF;
-            }
-            else
-            {
-                hdmaRemain--;
-            }
+            if (hdmaRemain == 0) { hdmaActive = false; hdmaRemain = 0xFF; }
+            else hdmaRemain--;
         }
 
-        // ================= MBC3 REAL-TIME CLOCK (RTC) =================
+        // ================= MBC3 REAL-TIME CLOCK (RTC) I PERSISTENCIA .SAV =================
 
         private void UpdateRtcCounters()
         {
             if ((rtcDh & 0x40) != 0) return; // Bit 6 = Halt
             long now = GetUnixSeconds();
             long diff = now - rtcBaseUnixSec;
-            if (diff <= 0) return;
+            if (diff < 0) { rtcBaseUnixSec = now; return; }
+            if (diff == 0) return;
 
             rtcBaseUnixSec = now;
-            long totalSec = rtcS + (long)rtcM * 60 + (long)rtcH * 3600 + (((rtcDh & 1) << 8) | rtcDl) * 86400L + diff;
+            long curDays = ((rtcDh & 1) << 8) | rtcDl;
+            long totalSec = rtcS + (long)rtcM * 60L + (long)rtcH * 3600L + curDays * 86400L + diff;
 
-            rtcS = (byte)(totalSec % 60); totalSec /= 60;
-            rtcM = (byte)(totalSec % 60); totalSec /= 60;
-            rtcH = (byte)(totalSec % 24); totalSec /= 24;
+            rtcS = (byte)(totalSec % 60L); totalSec /= 60L;
+            rtcM = (byte)(totalSec % 60L); totalSec /= 60L;
+            rtcH = (byte)(totalSec % 24L); totalSec /= 24L;
 
             long days = totalSec;
-            if (days > 511)
+            if (days > 511L)
             {
                 rtcDh |= 0x80; // Day Counter Carry
-                days &= 511;
+                days &= 511L;
             }
             rtcDl = (byte)(days & 0xFF);
             rtcDh = (byte)((rtcDh & 0xFE) | (int)((days >> 8) & 1));
@@ -379,6 +362,99 @@ namespace GbCgbV9Dev
                 case 0x0A: rtcH = (byte)(val & 0x1F); break;
                 case 0x0B: rtcDl = val; break;
                 case 0x0C: rtcDh = (byte)(val & 0xC1); break;
+            }
+            if (hasBattery)
+            {
+                ramDirty = true;
+                lastRamWriteTick = Environment.TickCount;
+            }
+        }
+
+        // Exporta SRAM + peu estandard de 48 bytes RTC (compatible VBA/BGB/SameBoy/mGBA)
+        public byte[] GetBatterySaveBytes(bool onlyIfDirty, int idleMs)
+        {
+            lock (emuLock)
+            {
+                bool useRtc = HasRtc;
+                int sramLen = (hasBattery && ramBanks > 0) ? eram.Length : 0;
+                if (sramLen == 0 && !useRtc) return null;
+
+                if (onlyIfDirty)
+                {
+                    if (!ramDirty) return null;
+                    if (unchecked(Environment.TickCount - lastRamWriteTick) < idleMs) return null;
+                }
+
+                ramDirty = false;
+                if (!useRtc)
+                {
+                    byte[] copy = new byte[sramLen];
+                    Buffer.BlockCopy(eram, 0, copy, 0, sramLen);
+                    return copy;
+                }
+
+                UpdateRtcCounters();
+                long ts = (rtcBaseUnixSec > 0) ? rtcBaseUnixSec : GetUnixSeconds();
+                byte[] output = new byte[sramLen + 48];
+                if (sramLen > 0) Buffer.BlockCopy(eram, 0, output, 0, sramLen);
+
+                using (MemoryStream ms = new MemoryStream(output, sramLen, 48, true))
+                using (BinaryWriter w = new BinaryWriter(ms))
+                {
+                    w.Write((uint)rtcS);
+                    w.Write((uint)rtcM);
+                    w.Write((uint)rtcH);
+                    w.Write((uint)rtcDl);
+                    w.Write((uint)rtcDh);
+                    w.Write((uint)rtcLatchS);
+                    w.Write((uint)rtcLatchM);
+                    w.Write((uint)rtcLatchH);
+                    w.Write((uint)rtcLatchDl);
+                    w.Write((uint)rtcLatchDh);
+                    w.Write(ts);
+                }
+                return output;
+            }
+        }
+
+        // Carrega SRAM i, si existeix el peu de 48 bytes (o 44 bytes legacy), restaura i avanca l'RTC
+        public bool LoadBatterySaveBytes(byte[] saveData)
+        {
+            lock (emuLock)
+            {
+                if (saveData == null || saveData.Length == 0) return false;
+
+                int sramLen = (ramBanks > 0 && eram != null) ? eram.Length : 0;
+                int copyLen = Math.Min(saveData.Length, sramLen);
+                if (copyLen > 0) Buffer.BlockCopy(saveData, 0, eram, 0, copyLen);
+                ramDirty = false;
+
+                if (!HasRtc) return false;
+
+                int extra = saveData.Length - sramLen;
+                if (extra != 48 && extra != 44) return false;
+
+                using (MemoryStream ms = new MemoryStream(saveData, sramLen, extra, false))
+                using (BinaryReader r = new BinaryReader(ms))
+                {
+                    rtcS       = (byte)(r.ReadUInt32() & 0x3F);
+                    rtcM       = (byte)(r.ReadUInt32() & 0x3F);
+                    rtcH       = (byte)(r.ReadUInt32() & 0x1F);
+                    rtcDl      = (byte)(r.ReadUInt32() & 0xFF);
+                    rtcDh      = (byte)(r.ReadUInt32() & 0xC1);
+                    rtcLatchS  = (byte)(r.ReadUInt32() & 0x3F);
+                    rtcLatchM  = (byte)(r.ReadUInt32() & 0x3F);
+                    rtcLatchH  = (byte)(r.ReadUInt32() & 0x1F);
+                    rtcLatchDl = (byte)(r.ReadUInt32() & 0xFF);
+                    rtcLatchDh = (byte)(r.ReadUInt32() & 0xC1);
+
+                    long savedTs = (extra == 48) ? r.ReadInt64() : (long)r.ReadUInt32();
+                    long now = GetUnixSeconds();
+                    rtcBaseUnixSec = (savedTs > 0 && savedTs <= now) ? savedTs : now;
+                }
+
+                UpdateRtcCounters();
+                return true;
             }
         }
     }

@@ -1,6 +1,6 @@
 ﻿# ==============================================================================
 # ui/02-RomAndSaves.ps1 (v9-CGB - GbCgbV9Dev)
-# Carrega de ROMs (.gb/.gbc), recents, bateria (.sav), Save States i helpers Hex
+# Carrega de ROMs (.gb/.gbc), recents, bateria (.sav + RTC 48B), Save States i Hex
 # Codi creat per Gemini
 # ==============================================================================
 
@@ -53,13 +53,16 @@ function Parse-SearchByte([string]$txt, [bool]$isHex, [ref]$valOut) {
 }
 
 function Save-BatteryRam([bool]$onlyIfDirty = $false) {
-    if (-not $script:currentRomPath -or -not $script:emu.HasBattery) { return }
-    $ram = if ($onlyIfDirty) { $script:emu.ConsumeDirtySaveRam(1500) } else { $script:emu.GetSaveRam() }
-    if ($null -ne $ram) {
+    if (-not $script:currentRomPath -or (-not $script:emu.HasBattery -and -not $script:emu.HasRtc)) { return }
+    $data = $script:emu.GetBatterySaveBytes($onlyIfDirty, 1500)
+    if ($null -ne $data) {
         $savPath = [System.IO.Path]::ChangeExtension($script:currentRomPath, ".sav")
         try {
-            [System.IO.File]::WriteAllBytes($savPath, $ram)
-            if ($onlyIfDirty) { Show-StatusToast "Partida desada (.sav)" 2 }
+            [System.IO.File]::WriteAllBytes($savPath, $data)
+            if ($onlyIfDirty) {
+                $msg = if ($script:emu.HasRtc) { "Partida + RTC desats (.sav)" } else { "Partida desada (.sav)" }
+                Show-StatusToast $msg 2
+            }
         }
         catch {}
     }
@@ -210,9 +213,9 @@ function Load-GbRom([string]$path) {
         $extraMsg = ""
 
         $savPath = [System.IO.Path]::ChangeExtension($path, ".sav")
-        if ($script:emu.HasBattery -and (Test-Path -LiteralPath $savPath)) {
-            $script:emu.LoadSaveRam([System.IO.File]::ReadAllBytes($savPath))
-            $extraMsg += " (.sav)"
+        if (($script:emu.HasBattery -or $script:emu.HasRtc) -and (Test-Path -LiteralPath $savPath)) {
+            $rtcLoaded = $script:emu.LoadBatterySaveBytes([System.IO.File]::ReadAllBytes($savPath))
+            $extraMsg += if ($rtcLoaded) { " (.sav+RTC)" } else { " (.sav)" }
         }
 
         $symPath = [System.IO.Path]::ChangeExtension($path, ".sym")

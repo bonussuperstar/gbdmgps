@@ -60,6 +60,7 @@ namespace GbCgbV9Dev
 
     public struct CheatEntry
     {
+        public int Bank; // -1 = bus directe / DMG, 0..7 = banc WRAM explicit (CGB)
         public ushort Addr;
         public byte Value;
         public bool Enabled;

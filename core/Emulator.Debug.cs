@@ -1,5 +1,6 @@
 ﻿// core/Emulator.Debug.cs - GbCgbV9Dev
-// Desassemblador SM83, .sym, BP/WP O(1), Peek/Poke (DMG+CGB), OAM color, Cheats i Trace
+// Desassemblador SM83, .sym, BP/WP O(1), Peek/Poke (DMG+CGB), OAM color,
+// Cercador RAM 8 bancs WRAM (32 KB), Cheats bancats i Trace Logger
 // Codi creat per Gemini
 using System;
 using System.Collections.Generic;
@@ -11,6 +12,13 @@ namespace GbCgbV9Dev
 {
     public partial class Emulator
     {
+        private struct SearchHit
+        {
+            public ushort Addr;
+            public sbyte Bank; // -1 = bus directe (ERAM/HRAM/DMG), 0..7 = banc WRAM explicit
+            public byte PrevVal;
+        }
+
         // Breakpoints i Watchpoints O(1)
         private readonly bool[] execBreakpoints = new bool[65536];
         private readonly bool[] writeWatchpoints = new bool[65536];
@@ -23,13 +31,13 @@ namespace GbCgbV9Dev
         public volatile bool BreakTriggered = false;
         public volatile string LastBreakReason = "";
 
-        // Simbols .sym, Cercador RAM/Cheats i Trace Logger
+        // Simbols .sym, Cercador RAM (DMG + 8 bancs WRAM CGB) / Cheats i Trace Logger
         private readonly Dictionary<int, string> symbolsByBankAddr = new Dictionary<int, string>();
         private readonly Dictionary<string, ushort> symbolToAddr = new Dictionary<string, ushort>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, int> symbolToBank = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         private volatile bool hasSymbols = false;
 
-        private List<ushort> searchAddrs = new List<ushort>();
-        private readonly byte[] searchSnapshot = new byte[65536];
+        private List<SearchHit> searchHits = new List<SearchHit>();
         private readonly List<CheatEntry> cheats = new List<CheatEntry>();
         private volatile bool hasCheats = false;
 
@@ -48,8 +56,9 @@ namespace GbCgbV9Dev
         {
             symbolsByBankAddr.Clear();
             symbolToAddr.Clear();
+            symbolToBank.Clear();
             hasSymbols = false;
-            searchAddrs.Clear();
+            searchHits.Clear();
             cheats.Clear();
             hasCheats = false;
         }
@@ -71,6 +80,7 @@ namespace GbCgbV9Dev
             {
                 symbolsByBankAddr.Clear();
                 symbolToAddr.Clear();
+                symbolToBank.Clear();
                 hasSymbols = false;
             }
         }
@@ -81,6 +91,7 @@ namespace GbCgbV9Dev
             {
                 symbolsByBankAddr.Clear();
                 symbolToAddr.Clear();
+                symbolToBank.Clear();
                 if (string.IsNullOrEmpty(content)) { hasSymbols = false; return 0; }
 
                 string[] lines = content.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
@@ -107,6 +118,7 @@ namespace GbCgbV9Dev
                         {
                             symbolsByBankAddr[(bank << 16) | addr] = sym;
                             symbolToAddr[sym] = addr;
+                            symbolToBank[sym] = bank;
                         }
                     }
                 }
@@ -115,24 +127,67 @@ namespace GbCgbV9Dev
             }
         }
 
-        public bool TryResolveAddress(string text, out ushort addr)
+        public bool TryResolveBankedAddress(string text, out int bank, out ushort addr)
         {
+            bank = -1;
             addr = 0;
             if (string.IsNullOrWhiteSpace(text)) return false;
             string clean = text.Trim();
 
+            // Format bancat explicit: BB:AAAA (p. ex. 02:D120 o 2:D120)
+            int colon = clean.IndexOf(':');
+            if (colon > 0 && colon < clean.Length - 1)
+            {
+                string bPart = clean.Substring(0, colon).Trim();
+                string aPart = clean.Substring(colon + 1).Trim();
+                if (bPart.StartsWith("B", StringComparison.OrdinalIgnoreCase)) bPart = bPart.Substring(1);
+                if (aPart.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) aPart = aPart.Substring(2);
+                else if (aPart.StartsWith("$")) aPart = aPart.Substring(1);
+
+                int parsedBank;
+                ushort parsedAddr;
+                if (int.TryParse(bPart, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out parsedBank) &&
+                    ushort.TryParse(aPart, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out parsedAddr))
+                {
+                    addr = parsedAddr;
+                    if (parsedAddr >= 0xC000 && parsedAddr < 0xE000 && parsedBank >= 0 && parsedBank <= 7)
+                        bank = (parsedAddr < 0xD000) ? 0 : (parsedBank == 0 ? 1 : parsedBank);
+                    else
+                        bank = -1;
+                    return true;
+                }
+                return false;
+            }
+
+            // Resolució per nom de simbol (.sym)
             if (hasSymbols)
             {
                 lock (emuLock)
                 {
                     ushort symAddr;
-                    if (symbolToAddr.TryGetValue(clean, out symAddr)) { addr = symAddr; return true; }
+                    if (symbolToAddr.TryGetValue(clean, out symAddr))
+                    {
+                        addr = symAddr;
+                        int symBank;
+                        if (cgbMode && symAddr >= 0xC000 && symAddr < 0xE000 &&
+                            symbolToBank.TryGetValue(clean, out symBank) && symBank >= 0 && symBank <= 7)
+                        {
+                            bank = (symAddr < 0xD000) ? 0 : (symBank == 0 ? 1 : symBank);
+                        }
+                        return true;
+                    }
                 }
             }
 
             if (clean.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) clean = clean.Substring(2);
             else if (clean.StartsWith("$")) clean = clean.Substring(1);
             return ushort.TryParse(clean, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out addr);
+        }
+
+        public bool TryResolveAddress(string text, out ushort addr)
+        {
+            int ignoredBank;
+            return TryResolveBankedAddress(text, out ignoredBank, out addr);
         }
 
         private int GetEffectiveBankForAddrInternal(ushort addr)
@@ -148,10 +203,16 @@ namespace GbCgbV9Dev
         private string GetSymbolAtInternal(ushort addr)
         {
             if (!hasSymbols) return null;
-            int bank = GetEffectiveBankForAddrInternal(addr);
+            return GetSymbolAtBankedInternal(GetEffectiveBankForAddrInternal(addr), addr);
+        }
+
+        private string GetSymbolAtBankedInternal(int bank, ushort addr)
+        {
+            if (!hasSymbols) return null;
+            int effBank = (bank >= 0) ? bank : GetEffectiveBankForAddrInternal(addr);
             string sym;
-            if (symbolsByBankAddr.TryGetValue((bank << 16) | addr, out sym)) return sym;
-            if (bank != 0 && symbolsByBankAddr.TryGetValue(addr, out sym)) return sym;
+            if (symbolsByBankAddr.TryGetValue((effBank << 16) | addr, out sym)) return sym;
+            if (effBank != 0 && symbolsByBankAddr.TryGetValue(addr, out sym)) return sym;
             return null;
         }
 
@@ -271,28 +332,77 @@ namespace GbCgbV9Dev
             }
         }
 
-        // ================= CERCADOR DE RAM I CHEATS =================
+        // ================= CERCADOR DE RAM (8 BANCS WRAM CGB) I CHEATS =================
 
-        private void ScanRegionInternal(ushort start, ushort end, bool filterVal, byte targetVal)
+        private byte PeekRamBankedInternal(int bank, ushort addr)
+        {
+            if (bank >= 0 && addr >= 0xC000 && addr < 0xE000)
+            {
+                if (addr < 0xD000) return wram[addr - 0xC000];
+                int b = cgbMode ? (bank == 0 ? 1 : (bank & 7)) : 1;
+                return wram[b * 0x1000 + (addr - 0xD000)];
+            }
+            return PeekByteInternal(addr);
+        }
+
+        public byte PeekBankedByte(int bank, ushort addr)
+        {
+            lock (emuLock) { return PeekRamBankedInternal(bank, addr); }
+        }
+
+        private bool PokeRamBankedUnlocked(int bank, ushort addr, byte val)
+        {
+            if (bank >= 0 && addr >= 0xC000 && addr < 0xE000)
+            {
+                if (addr < 0xD000) { wram[addr - 0xC000] = val; return true; }
+                int b = cgbMode ? (bank == 0 ? 1 : (bank & 7)) : 1;
+                wram[b * 0x1000 + (addr - 0xD000)] = val;
+                return true;
+            }
+            return PokeByteUnlocked(addr, val);
+        }
+
+        private void ScanRegionBankedInternal(sbyte bank, ushort start, ushort end, bool filterVal, byte targetVal)
         {
             for (int a = start; a <= end; a++)
             {
-                byte cur = PeekByteInternal((ushort)a);
-                searchSnapshot[a] = cur;
-                if (!filterVal || cur == targetVal) searchAddrs.Add((ushort)a);
+                ushort ua = (ushort)a;
+                byte cur = PeekRamBankedInternal(bank, ua);
+                if (!filterVal || cur == targetVal)
+                {
+                    searchHits.Add(new SearchHit { Addr = ua, Bank = bank, PrevVal = cur });
+                }
             }
         }
 
         public int RamSearchNew(bool includeEram, bool filterVal, byte targetVal)
         {
+            return RamSearchNew(includeEram, true, filterVal, targetVal);
+        }
+
+        public int RamSearchNew(bool includeEram, bool allWramBanks, bool filterVal, byte targetVal)
+        {
             lock (emuLock)
             {
-                searchAddrs.Clear();
+                searchHits.Clear();
+
                 if (includeEram && ramBanks > 0)
-                    ScanRegionInternal(0xA000, (mbcType == 2) ? (ushort)0xA1FF : (ushort)0xBFFF, filterVal, targetVal);
-                ScanRegionInternal(0xC000, 0xDFFF, filterVal, targetVal);
-                ScanRegionInternal(0xFF80, 0xFFFE, filterVal, targetVal);
-                return searchAddrs.Count;
+                    ScanRegionBankedInternal(-1, 0xA000, (mbcType == 2) ? (ushort)0xA1FF : (ushort)0xBFFF, filterVal, targetVal);
+
+                if (cgbMode && allWramBanks)
+                {
+                    // Escaneja els 8 bancs complets de WRAM (32 KB): B0 ($C000-$CFFF) i B1..B7 ($D000-$DFFF)
+                    ScanRegionBankedInternal(0, 0xC000, 0xCFFF, filterVal, targetVal);
+                    for (sbyte b = 1; b <= 7; b++)
+                        ScanRegionBankedInternal(b, 0xD000, 0xDFFF, filterVal, targetVal);
+                }
+                else
+                {
+                    ScanRegionBankedInternal(-1, 0xC000, 0xDFFF, filterVal, targetVal);
+                }
+
+                ScanRegionBankedInternal(-1, 0xFF80, 0xFFFE, filterVal, targetVal);
+                return searchHits.Count;
             }
         }
 
@@ -300,21 +410,26 @@ namespace GbCgbV9Dev
         {
             lock (emuLock)
             {
-                List<ushort> next = new List<ushort>(searchAddrs.Count);
-                for (int i = 0; i < searchAddrs.Count; i++)
+                List<SearchHit> next = new List<SearchHit>(searchHits.Count);
+                for (int i = 0; i < searchHits.Count; i++)
                 {
-                    ushort a = searchAddrs[i];
-                    byte cur = PeekByteInternal(a), prev = searchSnapshot[a];
+                    SearchHit h = searchHits[i];
+                    byte cur = PeekRamBankedInternal(h.Bank, h.Addr);
+                    byte prev = h.PrevVal;
                     bool keep =
                         (mode == 0 && cur == targetVal) ||
                         (mode == 1 && cur != prev) ||
                         (mode == 2 && cur == prev) ||
                         (mode == 3 && cur > prev) ||
                         (mode == 4 && cur < prev);
-                    if (keep) { searchSnapshot[a] = cur; next.Add(a); }
+                    if (keep)
+                    {
+                        h.PrevVal = cur;
+                        next.Add(h);
+                    }
                 }
-                searchAddrs = next;
-                return searchAddrs.Count;
+                searchHits = next;
+                return searchHits.Count;
             }
         }
 
@@ -322,21 +437,35 @@ namespace GbCgbV9Dev
         {
             lock (emuLock)
             {
-                int n = Math.Min(maxCount, searchAddrs.Count);
+                int n = Math.Min(maxCount, searchHits.Count);
                 string[] res = new string[n];
                 for (int i = 0; i < n; i++)
                 {
-                    ushort a = searchAddrs[i];
-                    byte cur = PeekByteInternal(a), prev = searchSnapshot[a];
-                    string sym = GetSymbolAtInternal(a);
-                    res[i] = string.Format("${0:X4} | Val: {1,3} (${1:X2}) | Abans: {2,3} (${2:X2}){3}",
-                        a, cur, prev, sym != null ? ("  [" + sym + "]") : "");
+                    SearchHit h = searchHits[i];
+                    byte cur = PeekRamBankedInternal(h.Bank, h.Addr);
+                    string sym = GetSymbolAtBankedInternal(h.Bank, h.Addr);
+                    string addrStr = (h.Bank >= 0)
+                        ? string.Format("{0:X2}:{1:X4}", h.Bank, h.Addr)
+                        : string.Format("  ${0:X4}", h.Addr);
+                    res[i] = string.Format("{0} | Val: {1,3} (${1:X2}) | Abans: {2,3} (${2:X2}){3}",
+                        addrStr, cur, h.PrevVal, sym != null ? ("  [" + sym + "]") : "");
                 }
                 return res;
             }
         }
 
-        public int GetRamSearchCount() { lock (emuLock) { return searchAddrs.Count; } }
+        public string GetRamSearchToken(int index)
+        {
+            lock (emuLock)
+            {
+                if (index < 0 || index >= searchHits.Count) return "";
+                SearchHit h = searchHits[index];
+                if (h.Bank >= 0) return string.Format("{0:X2}:{1:X4}", h.Bank, h.Addr);
+                return string.Format("{0:X4}", h.Addr);
+            }
+        }
+
+        public int GetRamSearchCount() { lock (emuLock) { return searchHits.Count; } }
 
         private void ApplyCheatsInternal()
         {
@@ -345,21 +474,34 @@ namespace GbCgbV9Dev
             try
             {
                 for (int i = 0; i < cheats.Count; i++)
-                    if (cheats[i].Enabled) PokeByteUnlocked(cheats[i].Addr, cheats[i].Value);
+                    if (cheats[i].Enabled) PokeRamBankedUnlocked(cheats[i].Bank, cheats[i].Addr, cheats[i].Value);
             }
             finally { inPoke = false; }
         }
 
         public void AddCheat(ushort addr, byte val, string label)
         {
+            AddCheat(-1, addr, val, label);
+        }
+
+        public void AddCheat(int bank, ushort addr, byte val, string label)
+        {
             lock (emuLock)
             {
+                int normBank = (bank >= 0 && addr >= 0xC000 && addr < 0xE000)
+                    ? ((addr < 0xD000) ? 0 : (bank == 0 ? 1 : (bank & 7)))
+                    : -1;
+                string defLbl = (normBank >= 0)
+                    ? string.Format("Cheat {0:X2}:{1:X4}", normBank, addr)
+                    : string.Format("Cheat ${0:X4}", addr);
+
                 cheats.Add(new CheatEntry
                 {
+                    Bank = normBank,
                     Addr = addr,
                     Value = val,
                     Enabled = true,
-                    Label = string.IsNullOrWhiteSpace(label) ? string.Format("Cheat ${0:X4}", addr) : label.Trim()
+                    Label = string.IsNullOrWhiteSpace(label) ? defLbl : label.Trim()
                 });
                 hasCheats = true;
             }
@@ -398,8 +540,14 @@ namespace GbCgbV9Dev
             {
                 string[] res = new string[cheats.Count];
                 for (int i = 0; i < cheats.Count; i++)
-                    res[i] = string.Format("[{0}] ${1:X4} = ${2:X2} ({2,3}) | {3}",
-                        cheats[i].Enabled ? "ON " : "off", cheats[i].Addr, cheats[i].Value, cheats[i].Label);
+                {
+                    CheatEntry c = cheats[i];
+                    string addrStr = (c.Bank >= 0)
+                        ? string.Format("{0:X2}:{1:X4}", c.Bank, c.Addr)
+                        : string.Format("  ${0:X4}", c.Addr);
+                    res[i] = string.Format("[{0}] {1} = ${2:X2} ({2,3}) | {3}",
+                        c.Enabled ? "ON " : "off", addrStr, c.Value, c.Label);
+                }
                 return res;
             }
         }
@@ -410,8 +558,11 @@ namespace GbCgbV9Dev
             {
                 string[] res = new string[cheats.Count];
                 for (int i = 0; i < cheats.Count; i++)
-                    res[i] = string.Format("{0:X4}|{1:X2}|{2}|{3}",
-                        cheats[i].Addr, cheats[i].Value, cheats[i].Enabled ? 1 : 0, cheats[i].Label.Replace("|", "-"));
+                {
+                    CheatEntry c = cheats[i];
+                    res[i] = string.Format("{0:X4}|{1:X2}|{2}|{3}|{4}",
+                        c.Addr, c.Value, c.Enabled ? 1 : 0, c.Label.Replace("|", "-"), c.Bank);
+                }
                 return res;
             }
         }
@@ -431,7 +582,9 @@ namespace GbCgbV9Dev
                             ushort.TryParse(p[0], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out a) &&
                             byte.TryParse(p[1], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out v))
                         {
-                            cheats.Add(new CheatEntry { Addr = a, Value = v, Enabled = (p[2] == "1"), Label = p[3] });
+                            int b = -1;
+                            if (p.Length >= 5) int.TryParse(p[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out b);
+                            cheats.Add(new CheatEntry { Bank = b, Addr = a, Value = v, Enabled = (p[2] == "1"), Label = p[3] });
                         }
                     }
                 }
