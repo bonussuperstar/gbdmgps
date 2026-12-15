@@ -131,7 +131,7 @@ function Toggle-PauseExecution {
 
 function Update-WindowTitleAndStatus {
     if (-not $script:emu.RomLoaded) { return }
-    $modeTag = if ($script:emu.IsCgbMode) { "CGB" } else { "DMG" }
+    $modeTag = if ($script:emu.IsCgbMode) { "CGB" } elseif ($script:emu.IsSgbMode) { "SGB" } else { "DMG" }
     $script:form.Text = "Game Boy $modeTag [Dev v9] - $($script:emu.RomTitle)"
     $script:baseStatusText = "$($script:emu.RomTitle) [$modeTag | $($script:emu.MbcName)]"
     if ($script:toastUntil -eq [DateTime]::MinValue) {

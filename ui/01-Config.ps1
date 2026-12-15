@@ -36,6 +36,7 @@ $script:baseStatusText = "Arrossega una ROM .gb/.gbc o ves a Arxiu -> Obrir ROM"
 $script:toastUntil = [DateTime]::MinValue
 $script:isShuttingDown = $false
 $script:lastHandledBreakReason = ""
+$script:lastSgbBorderVisible = $false
 
 # --- Referencies a les 7 finestres Dev ---
 $script:vramForm = $null
@@ -115,10 +116,11 @@ function Save-UserConfig {
             FrameBlend         = [bool]$script:runner.FrameBlend
             IntegerScale       = [bool]$script:canvas.IntegerScale
             VSync              = [bool]$script:runner.VSync
-            SmoothFilter       = [bool]$script:canvas.SmoothFilter
             SwapAB             = [bool]$script:gamepad.SwapAB
             CgbColorCorrection = [bool]$script:emu.CgbColorCorrection
             PreferDmgForHybrid = [bool]$script:emu.PreferDmgForHybrid
+            ShowSgbBorder      = [bool]$script:emu.ShowSgbBorder
+            UseSgbPalettes     = [bool]$script:emu.UseSgbPalettes
             RecentRoms         = @($script:recentRoms)
         }
         $json = $cfg | ConvertTo-Json -Depth 3
@@ -142,14 +144,15 @@ function Load-UserConfig {
             $v = [Math]::Max(0.0, [Math]::Min(1.0, [double]$cfg.Volume))
             $script:emu.Audio.UserVolume = [float]$v
         }
-        if ($null -ne $cfg.Muted)              { $script:emu.Audio.Muted            = [bool]$cfg.Muted }
-        if ($null -ne $cfg.FrameBlend)         { $script:runner.FrameBlend          = [bool]$cfg.FrameBlend }
-        if ($null -ne $cfg.IntegerScale)       { $script:canvas.IntegerScale        = [bool]$cfg.IntegerScale }
-        if ($null -ne $cfg.VSync)              { $script:runner.VSync               = [bool]$cfg.VSync }
-        if ($null -ne $cfg.SmoothFilter)       { $script:canvas.SmoothFilter        = [bool]$cfg.SmoothFilter }
-        if ($null -ne $cfg.SwapAB)             { $script:gamepad.SwapAB             = [bool]$cfg.SwapAB }
+        if ($null -ne $cfg.Muted)              { $script:emu.Audio.Muted        = [bool]$cfg.Muted }
+        if ($null -ne $cfg.FrameBlend)         { $script:runner.FrameBlend      = [bool]$cfg.FrameBlend }
+        if ($null -ne $cfg.IntegerScale)       { $script:canvas.IntegerScale    = [bool]$cfg.IntegerScale }
+        if ($null -ne $cfg.VSync)              { $script:runner.VSync           = [bool]$cfg.VSync }
+        if ($null -ne $cfg.SwapAB)             { $script:gamepad.SwapAB         = [bool]$cfg.SwapAB }
         if ($null -ne $cfg.CgbColorCorrection) { $script:emu.SetCgbColorCorrection([bool]$cfg.CgbColorCorrection) }
-        if ($null -ne $cfg.PreferDmgForHybrid) { $script:emu.PreferDmgForHybrid     = [bool]$cfg.PreferDmgForHybrid }
+        if ($null -ne $cfg.PreferDmgForHybrid) { $script:emu.PreferDmgForHybrid = [bool]$cfg.PreferDmgForHybrid }
+        if ($null -ne $cfg.ShowSgbBorder)      { $script:emu.ShowSgbBorder      = [bool]$cfg.ShowSgbBorder }
+        if ($null -ne $cfg.UseSgbPalettes)     { $script:emu.UseSgbPalettes     = [bool]$cfg.UseSgbPalettes }
 
         if ($null -ne $cfg.RecentRoms) {
             $list = New-Object System.Collections.Generic.List[string]

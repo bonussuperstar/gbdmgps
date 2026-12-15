@@ -1,5 +1,5 @@
 ﻿// core/Emulator.Ppu.cs - GbCgbV9Dev
-// PPU per scanline (DMG + CGB color), HDMA a HBlank i renderitzadors Dev VRAM/Tilemap
+// PPU per scanline (DMG + SGB + CGB color), HDMA a HBlank i visors Dev VRAM/Tilemap
 // Codi creat per Gemini
 using System;
 
@@ -25,14 +25,21 @@ namespace GbCgbV9Dev
         private readonly int[] frontBuffer = new int[160 * 144];
         private readonly int[] prevFrontBuffer = new int[160 * 144];
 
+        // Tons 2-bit post-paleta per a captures VRAM de Super Game Boy (CHR/PCT/PAL/ATTR_TRN)
+        private readonly byte[] backLcdShade = new byte[160 * 144];
+        private readonly byte[] frontLcdShade = new byte[160 * 144];
+
         private void ClearAllBuffers()
         {
             int c0 = cgbMode ? unchecked((int)0xFFFFFFFF) : palette[0];
             for (int i = 0; i < backBuffer.Length; i++) backBuffer[i] = c0;
+            Array.Clear(backLcdShade, 0, backLcdShade.Length);
+
             lock (frameLock)
             {
                 for (int i = 0; i < frontBuffer.Length; i++)
                     frontBuffer[i] = prevFrontBuffer[i] = c0;
+                Array.Clear(frontLcdShade, 0, frontLcdShade.Length);
             }
         }
 
@@ -42,6 +49,7 @@ namespace GbCgbV9Dev
             {
                 Buffer.BlockCopy(frontBuffer, 0, prevFrontBuffer, 0, frontBuffer.Length * 4);
                 Buffer.BlockCopy(backBuffer, 0, frontBuffer, 0, backBuffer.Length * 4);
+                Buffer.BlockCopy(backLcdShade, 0, frontLcdShade, 0, frontLcdShade.Length);
             }
         }
 
@@ -49,6 +57,22 @@ namespace GbCgbV9Dev
         {
             lock (frameLock)
             {
+                if (sgbMode && sgbMaskMode != 0)
+                {
+                    if (sgbMaskMode == 1)
+                    {
+                        Buffer.BlockCopy(sgbFrozenFrame, 0, dst, 0, dst.Length * 4);
+                    }
+                    else
+                    {
+                        int fill = (sgbMaskMode == 2)
+                            ? unchecked((int)0xFF000000)
+                            : ((sgbHasCustomPal && UseSgbPalettes) ? sgbPalArgb[0] : palette[0]);
+                        for (int i = 0; i < dst.Length; i++) dst[i] = fill;
+                    }
+                    return;
+                }
+
                 if (!blend)
                 {
                     Buffer.BlockCopy(frontBuffer, 0, dst, 0, dst.Length * 4);
@@ -155,14 +179,20 @@ namespace GbCgbV9Dev
                     int tileAddr = unsignedData ? (tileId * 16) : (0x1000 + ((sbyte)tileId) * 16);
                     int bit = 7 - (x & 7);
                     int colIdx = (((vram[tileAddr + fineY * 2 + 1] >> bit) & 1) << 1) | ((vram[tileAddr + fineY * 2] >> bit) & 1);
+                    int shade = (bgp >> (colIdx * 2)) & 3;
                     bgColorIdx[px] = (byte)colIdx;
-                    backBuffer[rowOffset + px] = palette[(bgp >> (colIdx * 2)) & 3];
+                    backLcdShade[rowOffset + px] = (byte)shade;
+                    backBuffer[rowOffset + px] = GetDmgOrSgbColor(px, ly, shade);
                 }
             }
             else
             {
-                int c0 = palette[0];
-                for (int px = 0; px < 160; px++) { bgColorIdx[px] = 0; backBuffer[rowOffset + px] = c0; }
+                for (int px = 0; px < 160; px++)
+                {
+                    bgColorIdx[px] = 0;
+                    backLcdShade[rowOffset + px] = 0;
+                    backBuffer[rowOffset + px] = GetDmgOrSgbColor(px, ly, 0);
+                }
             }
 
             if (bgEnable && (lcdc & 0x20) != 0 && ly >= wy && wx <= 166)
@@ -181,8 +211,10 @@ namespace GbCgbV9Dev
                         int tileAddr = unsignedData ? (tileId * 16) : (0x1000 + ((sbyte)tileId) * 16);
                         int bit = 7 - (x & 7);
                         int colIdx = (((vram[tileAddr + fineY * 2 + 1] >> bit) & 1) << 1) | ((vram[tileAddr + fineY * 2] >> bit) & 1);
+                        int shade = (bgp >> (colIdx * 2)) & 3;
                         bgColorIdx[px] = (byte)colIdx;
-                        backBuffer[rowOffset + px] = palette[(bgp >> (colIdx * 2)) & 3];
+                        backLcdShade[rowOffset + px] = (byte)shade;
+                        backBuffer[rowOffset + px] = GetDmgOrSgbColor(px, ly, shade);
                     }
                 }
                 winLine++;
@@ -227,7 +259,11 @@ namespace GbCgbV9Dev
                         if (colIdx == 0) continue;
                         spriteDrawn[px] = true;
                         if (!behindBg || bgColorIdx[px] == 0)
-                            backBuffer[rowOffset + px] = palette[(pal >> (colIdx * 2)) & 3];
+                        {
+                            int shade = (pal >> (colIdx * 2)) & 3;
+                            backLcdShade[rowOffset + px] = (byte)shade;
+                            backBuffer[rowOffset + px] = GetDmgOrSgbColor(px, ly, shade);
+                        }
                     }
                 }
             }

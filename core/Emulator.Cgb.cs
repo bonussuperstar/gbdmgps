@@ -104,6 +104,7 @@ namespace GbCgbV9Dev
             {
                 CgbColorCorrection = enabled;
                 RebuildCgbPaletteCaches();
+                RebuildSgbColorCaches();
             }
         }
 

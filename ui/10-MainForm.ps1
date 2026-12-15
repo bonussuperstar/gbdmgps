@@ -1,13 +1,13 @@
 ﻿# ==============================================================================
-# ui/10-MainForm.ps1 (v9-CGB - GbCgbV9Dev)
-# Finestra principal, menus DMG/CGB, teclat, timers (20 Hz Dev / 2 Hz UI) i cicle
+# ui/10-MainForm.ps1 (v9-CGB/SGB - GbCgbV9Dev)
+# Finestra principal, menus DMG/SGB/CGB, teclat, timers (20 Hz Dev / 2 Hz UI)
 # Codi creat per Gemini
 # ==============================================================================
 
 Load-UserConfig
 
 $script:form = New-Object System.Windows.Forms.Form
-$script:form.Text = "Game Boy DMG/CGB [Dev v9] - PowerShell"
+$script:form.Text = "Game Boy DMG/SGB/CGB [Dev v9] - PowerShell"
 $script:form.MinimumSize = New-Object System.Drawing.Size(340, 360)
 $script:form.StartPosition = "CenterScreen"
 $script:form.BackColor = [System.Drawing.Color]::Black
@@ -43,16 +43,14 @@ $mFile.DropDownItems.AddRange(@(
 Update-RecentRomsMenu
 
 $mVideo = New-Object System.Windows.Forms.ToolStripMenuItem("&Video")
-$script:miBlend    = New-Object System.Windows.Forms.ToolStripMenuItem("LCD Ghosting / Anti-parpelleig (F5)");    $script:miBlend.Checked    = $script:runner.FrameBlend
-$script:miIntScale = New-Object System.Windows.Forms.ToolStripMenuItem("Escalat enter exacte 1x/2x/3x/4x (F6)");  $script:miIntScale.Checked = $script:canvas.IntegerScale
-$script:miVSync    = New-Object System.Windows.Forms.ToolStripMenuItem("VSync amb DWM (F7)");                     $script:miVSync.Checked    = $script:runner.VSync
-$script:miSmooth   = New-Object System.Windows.Forms.ToolStripMenuItem("Filtre suau bilineal (F8)");              $script:miSmooth.Checked   = $script:canvas.SmoothFilter
-$script:miCgbColor = New-Object System.Windows.Forms.ToolStripMenuItem("Correccio de color LCD Game Boy Color");  $script:miCgbColor.Checked = $script:emu.CgbColorCorrection
-$script:miForceDmg = New-Object System.Windows.Forms.ToolStripMenuItem("Forcar mode DMG en cartutxos hibrids (0x80)"); $script:miForceDmg.Checked = $script:emu.PreferDmgForHybrid
+$script:miBlend     = New-Object System.Windows.Forms.ToolStripMenuItem("LCD Ghosting / Anti-parpelleig (F5)");   $script:miBlend.Checked     = $script:runner.FrameBlend
+$script:miIntScale  = New-Object System.Windows.Forms.ToolStripMenuItem("Escalat enter exacte 1x/2x/3x/4x (F6)"); $script:miIntScale.Checked  = $script:canvas.IntegerScale
+$script:miVSync     = New-Object System.Windows.Forms.ToolStripMenuItem("VSync amb DWM (F7)");                    $script:miVSync.Checked     = $script:runner.VSync
+$script:miSgbBorder = New-Object System.Windows.Forms.ToolStripMenuItem("Marcs Super Game Boy (256x224)");        $script:miSgbBorder.Checked = $script:emu.ShowSgbBorder
 $mVideo.DropDownItems.AddRange(@(
-    $script:miBlend, $script:miIntScale, $script:miVSync, $script:miSmooth,
+    $script:miBlend, $script:miIntScale, $script:miVSync,
     (New-Object System.Windows.Forms.ToolStripSeparator),
-    $script:miCgbColor, $script:miForceDmg
+    $script:miSgbBorder
 ))
 
 $mAudio = New-Object System.Windows.Forms.ToolStripMenuItem("A&udio")
@@ -71,7 +69,8 @@ $mAudio.DropDownItems.AddRange(@(
     $miTestTone, $miAudioDiag
 ))
 
-$mPal = New-Object System.Windows.Forms.ToolStripMenuItem("&Paleta DMG")
+# Menu reanomenat: Paleta DMG + Correccio CGB/SGB + Paletes SGB + Mode DMG/SGB forcat
+$mPal = New-Object System.Windows.Forms.ToolStripMenuItem("&Paleta i Modes")
 $script:paletteItems = @()
 for ($i = 0; $i -lt $script:palettes.Count; $i++) {
     $item = New-Object System.Windows.Forms.ToolStripMenuItem("$($script:palettes[$i].Name) (F$($i+1))")
@@ -80,20 +79,27 @@ for ($i = 0; $i -lt $script:palettes.Count; $i++) {
     $mPal.DropDownItems.Add($item) | Out-Null
     $script:paletteItems += $item
 }
+$script:miCgbColor = New-Object System.Windows.Forms.ToolStripMenuItem("Correccio de color LCD (CGB / SGB)");             $script:miCgbColor.Checked = $script:emu.CgbColorCorrection
+$script:miSgbPal   = New-Object System.Windows.Forms.ToolStripMenuItem("Paletes de color Super Game Boy (SGB)");          $script:miSgbPal.Checked   = $script:emu.UseSgbPalettes
+$script:miForceDmg = New-Object System.Windows.Forms.ToolStripMenuItem("Forcar mode DMG/SGB en cartutxos hibrids (0x80)");$script:miForceDmg.Checked = $script:emu.PreferDmgForHybrid
+$mPal.DropDownItems.AddRange(@(
+    (New-Object System.Windows.Forms.ToolStripSeparator),
+    $script:miCgbColor, $script:miSgbPal, $script:miForceDmg
+))
 
 $mDev = New-Object System.Windows.Forms.ToolStripMenuItem("&Dev")
-$miDevVram   = New-Object System.Windows.Forms.ToolStripMenuItem("Visor VRAM, Tilemaps i CRAM CGB");    $miDevVram.ShortcutKeys   = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D1
-$miDevSerial = New-Object System.Windows.Forms.ToolStripMenuItem("Consola Port Serie (0xFF01/02)");     $miDevSerial.ShortcutKeys = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D2
-$miDevScope  = New-Object System.Windows.Forms.ToolStripMenuItem("Oscil·loscopi APU (4 Canals)");       $miDevScope.ShortcutKeys  = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D3
-$miDevCpu    = New-Object System.Windows.Forms.ToolStripMenuItem("Depurador CPU SM83 (Desassemblador)"); $miDevCpu.ShortcutKeys   = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D4
-$miDevHex    = New-Object System.Windows.Forms.ToolStripMenuItem("Visor / Editor Hexadecimal (64 KB)"); $miDevHex.ShortcutKeys    = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D5
-$miDevOam    = New-Object System.Windows.Forms.ToolStripMenuItem("Inspector OAM (40 Sprites)");         $miDevOam.ShortcutKeys    = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D6
-$miDevCheat  = New-Object System.Windows.Forms.ToolStripMenuItem("Cercador RAM i Cheats");              $miDevCheat.ShortcutKeys  = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D7
+$miDevVram   = New-Object System.Windows.Forms.ToolStripMenuItem("Visor VRAM, Tilemaps i CRAM CGB");     $miDevVram.ShortcutKeys   = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D1
+$miDevSerial = New-Object System.Windows.Forms.ToolStripMenuItem("Consola Port Serie (0xFF01/02)");      $miDevSerial.ShortcutKeys = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D2
+$miDevScope  = New-Object System.Windows.Forms.ToolStripMenuItem("Oscil·loscopi APU (4 Canals)");        $miDevScope.ShortcutKeys  = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D3
+$miDevCpu    = New-Object System.Windows.Forms.ToolStripMenuItem("Depurador CPU SM83 (Desassemblador)"); $miDevCpu.ShortcutKeys    = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D4
+$miDevHex    = New-Object System.Windows.Forms.ToolStripMenuItem("Visor / Editor Hexadecimal (64 KB)");  $miDevHex.ShortcutKeys    = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D5
+$miDevOam    = New-Object System.Windows.Forms.ToolStripMenuItem("Inspector OAM (40 Sprites)");          $miDevOam.ShortcutKeys    = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D6
+$miDevCheat  = New-Object System.Windows.Forms.ToolStripMenuItem("Cercador RAM i Cheats");               $miDevCheat.ShortcutKeys  = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D7
 $miDevSym    = New-Object System.Windows.Forms.ToolStripMenuItem("Carregar simbols (.sym)...")
 $script:miDevTrace = New-Object System.Windows.Forms.ToolStripMenuItem("Trace Logger CPU a fitxer...")
-$script:miLayerBg  = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Background");         $script:miLayerBg.Checked  = $true
-$script:miLayerWin = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Window");             $script:miLayerWin.Checked = $true
-$script:miLayerObj = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Sprites (OBJ)");      $script:miLayerObj.Checked = $true
+$script:miLayerBg  = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Background");          $script:miLayerBg.Checked  = $true
+$script:miLayerWin = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Window");              $script:miLayerWin.Checked = $true
+$script:miLayerObj = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Sprites (OBJ)");       $script:miLayerObj.Checked = $true
 $miDevAll = New-Object System.Windows.Forms.ToolStripMenuItem("Obrir totes les eines Dev")
 $mDev.DropDownItems.AddRange(@(
     $miDevVram, $miDevSerial, $miDevScope, (New-Object System.Windows.Forms.ToolStripSeparator),
@@ -118,24 +124,24 @@ Teclat i XInput:
   Turbo (x3)      : Espai / Gatell dret (RT) o RB
   Pausa / Reset   : P / R  |  Save States: F9 / F10 (Ranures 1-5)
 
-Game Boy Color (v9-CGB):
-  - Autodeteccio DMG / CGB (0x0143) + MBC3 RTC
-  - 16 KB VRAM (VBK), 32 KB WRAM (SVBK), Doble Velocitat (KEY1), GDMA/HDMA
-  - Correccio de color LCD GBC i mode DMG forcat per a hibrids al menu Video
+Game Boy Color i Super Game Boy (v9):
+  - Autodeteccio DMG / SGB (0x0146) / CGB (0x0143) + MBC3 RTC (48 B)
+  - Marcs Super Game Boy (256x224) al menu Video
+  - Paletes DMG/SGB, correccio LCD i mode DMG/SGB forcat al menu Paleta i Modes
 
-Eines Dev (Fases 1, 2 i 3):
+Eines Dev:
   Ctrl+1 : Visor VRAM (Banc 0/1), Tilemaps a color i 16 paletes CRAM
   Ctrl+2 : Consola Port Serie (0xFF01/02)
   Ctrl+3 : Oscil·loscopi APU (4 Canals + Wave RAM)
   Ctrl+4 : Depurador CPU SM83 (F5 Run, F11 Step, F8 Over, F7 Frame, Trace, .sym)
   Ctrl+5 : Visor / Editor Hexadecimal (64 KB + Poke + Watchpoints)
   Ctrl+6 : Inspector OAM (40 Sprites 4x a color)
-  Ctrl+7 : Cercador de RAM i Cheats (congelacio + .cht)
+  Ctrl+7 : Cercador de RAM (8 bancs WRAM CGB) i Cheats (.cht)
 
 Video i Audio (desat a GameBoyDMG_config.json):
-  F1-F4 Paletes DMG | F5 LCD | F6 Enter | F7 VSync | F8 Suau | M Silenci | +/- Volum
+  F1-F4 Paletes DMG | F5 LCD | F6 Enter | F7 VSync | M Silenci | +/- Volum
 "@
-    [System.Windows.Forms.MessageBox]::Show($msg, "Controls Game Boy DMG/CGB [Dev v9]", "OK", "Information") | Out-Null
+    [System.Windows.Forms.MessageBox]::Show($msg, "Controls Game Boy DMG/SGB/CGB [Dev v9]", "OK", "Information") | Out-Null
 })
 
 $script:menuStrip.Items.AddRange(@($mFile, $mVideo, $mAudio, $mPal, $mDev, $mCtrl))
@@ -161,11 +167,33 @@ $script:form.Controls.Add($script:menuStrip)
 
 Set-GbPalette $script:paletteIndex $false
 
+# --- Ajust automatic de mida quan entra/surt un marc Super Game Boy ---
+function Update-SgbWindowLayout([bool]$sgbVisible) {
+    $script:lastSgbBorderVisible = $sgbVisible
+    $script:runner.ForceRepaint()
+    if ($script:form.WindowState -ne [System.Windows.Forms.FormWindowState]::Normal) { return }
+
+    $chromeH = $script:menuStrip.Height + $script:statusStrip.Height
+    $wa = [System.Windows.Forms.Screen]::FromControl($script:form).WorkingArea
+    $frameW = $script:form.Width - $script:form.ClientSize.Width
+    $frameH = $script:form.Height - $script:form.ClientSize.Height
+    $maxW = [Math]::Max(320, $wa.Width - $frameW - 16)
+    $maxH = [Math]::Max(288, $wa.Height - $frameH - $chromeH - 16)
+
+    if ($sgbVisible) {
+        $s = [Math]::Max(1, [Math]::Min(3, [Math]::Min([int][Math]::Floor($maxW / 256), [int][Math]::Floor($maxH / 224))))
+        $script:form.ClientSize = New-Object System.Drawing.Size((256 * $s), (224 * $s + $chromeH))
+    }
+    else {
+        $s = [Math]::Max(1, [Math]::Min(4, [Math]::Min([int][Math]::Floor($maxW / 160), [int][Math]::Floor($maxH / 144))))
+        $script:form.ClientSize = New-Object System.Drawing.Size((160 * $s), (144 * $s + $chromeH))
+    }
+}
+
 # --- Funcions de commutacio (amb persistencia JSON) ---
 function Toggle-Blend    { $script:runner.FrameBlend   = -not $script:runner.FrameBlend;   $script:miBlend.Checked    = $script:runner.FrameBlend;   $script:runner.ForceRepaint(); Save-UserConfig }
 function Toggle-IntScale { $script:canvas.IntegerScale = -not $script:canvas.IntegerScale; $script:miIntScale.Checked = $script:canvas.IntegerScale; $script:canvas.Invalidate();   Save-UserConfig }
 function Toggle-VSync    { $script:runner.VSync        = -not $script:runner.VSync;        $script:miVSync.Checked    = $script:runner.VSync;        Save-UserConfig }
-function Toggle-Smooth   { $script:canvas.SmoothFilter = -not $script:canvas.SmoothFilter; $script:miSmooth.Checked   = $script:canvas.SmoothFilter; $script:canvas.Invalidate();   Save-UserConfig }
 function Toggle-Mute     { $script:emu.Audio.Muted     = -not $script:emu.Audio.Muted;     $script:miMute.Checked     = $script:emu.Audio.Muted;     Save-UserConfig }
 function Adjust-Volume([float]$delta) {
     $v = [Math]::Max(0.0, [Math]::Min(1.0, [Math]::Round($script:emu.Audio.UserVolume + $delta, 2)))
@@ -177,11 +205,25 @@ function Adjust-Volume([float]$delta) {
 $script:miBlend.Add_Click({ Toggle-Blend })
 $script:miIntScale.Add_Click({ Toggle-IntScale })
 $script:miVSync.Add_Click({ Toggle-VSync })
-$script:miSmooth.Add_Click({ Toggle-Smooth })
+$script:miSgbBorder.Add_Click({
+    $next = -not $script:emu.ShowSgbBorder
+    $script:emu.ShowSgbBorder = $next
+    $script:miSgbBorder.Checked = $next
+    Update-SgbWindowLayout $script:emu.IsSgbBorderVisible
+    Save-UserConfig
+})
+
 $script:miCgbColor.Add_Click({
     $next = -not $script:emu.CgbColorCorrection
     $script:emu.SetCgbColorCorrection($next)
     $script:miCgbColor.Checked = $next
+    $script:runner.ForceRepaint()
+    Save-UserConfig
+})
+$script:miSgbPal.Add_Click({
+    $next = -not $script:emu.UseSgbPalettes
+    $script:emu.UseSgbPalettes = $next
+    $script:miSgbPal.Checked = $next
     $script:runner.ForceRepaint()
     Save-UserConfig
 })
@@ -191,7 +233,7 @@ $script:miForceDmg.Add_Click({
     $script:miForceDmg.Checked = $next
     Save-UserConfig
     if ($script:emu.RomLoaded -and $script:emu.CartSupportsCgb) {
-        Show-StatusToast "Prem R (Reiniciar) per aplicar el canvi DMG/CGB" 3
+        Show-StatusToast "Prem R (Reiniciar) per aplicar el canvi DMG/SGB <-> CGB" 3
     }
 })
 
@@ -275,7 +317,6 @@ $script:form.Add_KeyDown({
         ([System.Windows.Forms.Keys]::F5)       { Toggle-Blend }
         ([System.Windows.Forms.Keys]::F6)       { Toggle-IntScale }
         ([System.Windows.Forms.Keys]::F7)       { Toggle-VSync }
-        ([System.Windows.Forms.Keys]::F8)       { Toggle-Smooth }
         ([System.Windows.Forms.Keys]::F9)       { Save-CurrentState; $e.Handled = $true; $e.SuppressKeyPress = $true }
         ([System.Windows.Forms.Keys]::F10)      { Load-CurrentState; $e.Handled = $true; $e.SuppressKeyPress = $true }
         ([System.Windows.Forms.Keys]::D1)       { Select-StateSlot 1 }
@@ -326,7 +367,7 @@ $script:devTimer.Add_Tick({
 
         $script:vramPalCanvas.UpdateFromEmulator($script:emu)
 
-        $hwStr   = if ($ppu.CgbMode) { "CGB" } else { "DMG" }
+        $hwStr   = if ($ppu.CgbMode) { "CGB" } elseif ($script:emu.IsSgbMode) { "SGB" } else { "DMG" }
         $lcdOn   = if (($ppu.Lcdc -band 0x80) -ne 0) { "ON" } else { "OFF" }
         $sprH    = if (($ppu.Lcdc -band 0x04) -ne 0) { "8x16" } else { "8x8" }
         $hdmaStr = if ($ppu.HdmaActive) { "ON" } else { "off" }
@@ -371,11 +412,16 @@ $script:devTimer.Add_Tick({
     }
 })
 
-# --- Timer lleuger per barra d'estat i auto-desat .sav ---
+# --- Timer lleuger per barra d'estat, auto-desat .sav i canvi de marc SGB ---
 $script:uiTimer = New-Object System.Windows.Forms.Timer
 $script:uiTimer.Interval = 500
 $script:uiTimer.Add_Tick({
     Save-BatteryRam $true
+
+    $sgbVis = $script:emu.IsSgbBorderVisible
+    if ($sgbVis -ne $script:lastSgbBorderVisible) {
+        Update-SgbWindowLayout $sgbVis
+    }
 
     if ($script:toastUntil -ne [DateTime]::MinValue -and [DateTime]::Now -ge $script:toastUntil) {
         $script:toastUntil = [DateTime]::MinValue
@@ -399,8 +445,7 @@ $script:uiTimer.Add_Tick({
 })
 
 $script:form.Add_Shown({
-    $script:form.ClientSize = New-Object System.Drawing.Size(640, (576 + $script:menuStrip.Height + $script:statusStrip.Height))
-    $script:runner.ForceRepaint()
+    Update-SgbWindowLayout $false
     if ($script:initialRomPath) { Load-GbRom $script:initialRomPath }
     $script:runner.Start()
     $script:uiTimer.Start()

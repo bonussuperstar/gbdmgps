@@ -14,33 +14,70 @@ namespace GbCgbV9Dev
     public class GbCanvas : Panel
     {
         public readonly int[] Pixels = new int[160 * 144];
-        private GCHandle pixelHandle;
-        private Bitmap displayBitmap;
-        public bool IntegerScale = true, SmoothFilter = false;
+        public readonly int[] SgbPixels = new int[256 * 224];
+        private GCHandle pixelHandle, sgbHandle;
+        private Bitmap displayBitmap, sgbBitmap;
+        public bool IntegerScale = true;
+        public bool SgbBorderActive = false;
 
         public GbCanvas()
         {
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.Opaque, true);
-            UpdateStyles(); BackColor = Color.Black; Dock = DockStyle.Fill;
+            UpdateStyles();
+            BackColor = Color.Black;
+            Dock = DockStyle.Fill;
+
             pixelHandle = GCHandle.Alloc(Pixels, GCHandleType.Pinned);
             displayBitmap = new Bitmap(160, 144, 160 * 4, PixelFormat.Format32bppRgb, pixelHandle.AddrOfPinnedObject());
+
+            sgbHandle = GCHandle.Alloc(SgbPixels, GCHandleType.Pinned);
+            sgbBitmap = new Bitmap(256, 224, 256 * 4, PixelFormat.Format32bppRgb, sgbHandle.AddrOfPinnedObject());
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            Graphics g = e.Graphics; g.Clear(Color.Black);
+            Graphics g = e.Graphics;
+            g.Clear(Color.Black);
             int cw = ClientSize.Width, ch = ClientSize.Height;
-            if (cw <= 0 || ch <= 0 || displayBitmap == null) return;
+            Bitmap bmp = SgbBorderActive ? sgbBitmap : displayBitmap;
+            int bw = SgbBorderActive ? 256 : 160;
+            int bh = SgbBorderActive ? 224 : 144;
+            if (cw <= 0 || ch <= 0 || bmp == null) return;
+
             int dw, dh;
-            if (IntegerScale && cw >= 160 && ch >= 144) { int s = Math.Max(1, Math.Min(cw / 160, ch / 144)); dw = 160 * s; dh = 144 * s; }
-            else { double s = Math.Min(cw / 160.0, ch / 144.0); dw = (int)Math.Round(160 * s); dh = (int)Math.Round(144 * s); }
-            g.InterpolationMode = SmoothFilter ? InterpolationMode.HighQualityBilinear : InterpolationMode.NearestNeighbor;
-            g.PixelOffsetMode = PixelOffsetMode.Half; g.CompositingMode = CompositingMode.SourceCopy; g.CompositingQuality = CompositingQuality.HighSpeed;
-            g.DrawImage(displayBitmap, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
+            if (IntegerScale && cw >= bw && ch >= bh)
+            {
+                int s = Math.Max(1, Math.Min(cw / bw, ch / bh));
+                dw = bw * s;
+                dh = bh * s;
+            }
+            else
+            {
+                double s = Math.Min(cw / (double)bw, ch / (double)bh);
+                dw = (int)Math.Round(bw * s);
+                dh = (int)Math.Round(bh * s);
+            }
+
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            g.CompositingMode = CompositingMode.SourceCopy;
+            g.CompositingQuality = CompositingQuality.HighSpeed;
+            g.DrawImage(bmp, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
         }
 
         protected override void OnResize(EventArgs e) { base.OnResize(e); Invalidate(); }
-        protected override void Dispose(bool d) { if (d && displayBitmap != null) { displayBitmap.Dispose(); displayBitmap = null; } if (pixelHandle.IsAllocated) pixelHandle.Free(); base.Dispose(d); }
+
+        protected override void Dispose(bool d)
+        {
+            if (d)
+            {
+                if (displayBitmap != null) { displayBitmap.Dispose(); displayBitmap = null; }
+                if (sgbBitmap != null) { sgbBitmap.Dispose(); sgbBitmap = null; }
+            }
+            if (pixelHandle.IsAllocated) pixelHandle.Free();
+            if (sgbHandle.IsAllocated) sgbHandle.Free();
+            base.Dispose(d);
+        }
     }
 
     public class VramTilesCanvas : Panel

@@ -42,11 +42,19 @@ namespace GbCgbV9Dev
             if (thread != null && thread.IsAlive) thread.Join(500);
         }
 
+        private void CopyActiveFrameToCanvas()
+        {
+            bool showSgb = emu.IsSgbBorderVisible;
+            canvas.SgbBorderActive = showSgb;
+            if (showSgb) emu.CopySgbDisplayBuffer(canvas.SgbPixels, FrameBlend);
+            else emu.CopyDisplayBuffer(canvas.Pixels, FrameBlend);
+        }
+
         public void ForceRepaint()
         {
             if (canvas.IsHandleCreated && !canvas.IsDisposed)
             {
-                emu.CopyDisplayBuffer(canvas.Pixels, FrameBlend);
+                CopyActiveFrameToCanvas();
                 canvas.Invalidate();
             }
         }
@@ -69,7 +77,7 @@ namespace GbCgbV9Dev
             Interlocked.Exchange(ref paintPending, 0);
             if (!canvas.IsDisposed)
             {
-                emu.CopyDisplayBuffer(canvas.Pixels, FrameBlend);
+                CopyActiveFrameToCanvas();
                 canvas.Invalidate();
                 canvas.Update();
             }

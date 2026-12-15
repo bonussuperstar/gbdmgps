@@ -156,6 +156,7 @@ namespace GbCgbV9Dev
                 cartCgbOnly = (cgbFlag == 0xC0);
                 cartSupportsCgb = (cgbFlag == 0x80 || cgbFlag == 0xC0);
                 cgbMode = cartCgbOnly || (cartSupportsCgb && !PreferDmgForHybrid);
+                cartSupportsSgb = (rom[0x0146] == 0x03);
 
                 // En cartutxos CGB el titol ocupa fins a 0x013E (11 bytes) o 0x0142
                 int titleEnd = cartSupportsCgb ? 0x013E : 0x0142;
@@ -305,6 +306,7 @@ namespace GbCgbV9Dev
             vblankReached = false; lcdOffFrames = 0;
 
             ResetCgbHardware();
+            ResetSgbHardware();
             ResetDebugState();
             Audio.Reset();
             ClearAllBuffers();
@@ -547,6 +549,7 @@ namespace GbCgbV9Dev
             switch (addr)
             {
                 case 0xFF00:
+                if (sgbMode && joySelect == 0x30) return ReadSgbJoypadId();
                     SyncInput();
                     byte res = (byte)(0xC0 | joySelect | 0x0F);
                     if ((joySelect & 0x10) == 0) res &= (byte)(0xF0 | (joyDir & 0x0F));
