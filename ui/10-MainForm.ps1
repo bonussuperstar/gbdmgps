@@ -1,10 +1,14 @@
 ﻿# ==============================================================================
-# ui/10-MainForm.ps1 (v9-CGB/SGB - GbCgbV9Dev)
-# Finestra principal, menus DMG/SGB/CGB, teclat, timers (20 Hz Dev / 2 Hz UI)
+# ui/10-MainForm.ps1 (v9-DMG/SGB/CGB - GbCgbV9Dev)
+# Finestra principal, menus, llençador de visualitzadors, teclat, timers i cicle
 # Codi creat per Gemini
 # ==============================================================================
 
 Load-UserConfig
+
+if ($null -eq $script:launchedVisualizers) {
+    $script:launchedVisualizers = New-Object System.Collections.Generic.List[System.Diagnostics.Process]
+}
 
 $script:form = New-Object System.Windows.Forms.Form
 $script:form.Text = "Game Boy DMG/SGB/CGB [Dev v9] - PowerShell"
@@ -69,7 +73,6 @@ $mAudio.DropDownItems.AddRange(@(
     $miTestTone, $miAudioDiag
 ))
 
-# Menu reanomenat: Paleta DMG + Correccio CGB/SGB + Paletes SGB + Mode DMG/SGB forcat
 $mPal = New-Object System.Windows.Forms.ToolStripMenuItem("&Paleta i Modes")
 $script:paletteItems = @()
 for ($i = 0; $i -lt $script:palettes.Count; $i++) {
@@ -79,13 +82,91 @@ for ($i = 0; $i -lt $script:palettes.Count; $i++) {
     $mPal.DropDownItems.Add($item) | Out-Null
     $script:paletteItems += $item
 }
-$script:miCgbColor = New-Object System.Windows.Forms.ToolStripMenuItem("Correccio de color LCD (CGB / SGB)");             $script:miCgbColor.Checked = $script:emu.CgbColorCorrection
-$script:miSgbPal   = New-Object System.Windows.Forms.ToolStripMenuItem("Paletes de color Super Game Boy (SGB)");          $script:miSgbPal.Checked   = $script:emu.UseSgbPalettes
-$script:miForceDmg = New-Object System.Windows.Forms.ToolStripMenuItem("Forcar mode DMG/SGB en cartutxos hibrids (0x80)");$script:miForceDmg.Checked = $script:emu.PreferDmgForHybrid
+$script:miCgbColor = New-Object System.Windows.Forms.ToolStripMenuItem("Correccio de color LCD (CGB / SGB)");              $script:miCgbColor.Checked = $script:emu.CgbColorCorrection
+$script:miSgbPal   = New-Object System.Windows.Forms.ToolStripMenuItem("Paletes de color Super Game Boy (SGB)");           $script:miSgbPal.Checked   = $script:emu.UseSgbPalettes
+$script:miForceDmg = New-Object System.Windows.Forms.ToolStripMenuItem("Forcar mode DMG/SGB en cartutxos hibrids (0x80)"); $script:miForceDmg.Checked = $script:emu.PreferDmgForHybrid
 $mPal.DropDownItems.AddRange(@(
     (New-Object System.Windows.Forms.ToolStripSeparator),
     $script:miCgbColor, $script:miSgbPal, $script:miForceDmg
 ))
+
+# --- Llençador de visualitzadors externs via Named Pipe ---
+function Start-ExternalVisualizer([string]$scriptPath) {
+    if (-not (Test-Path -LiteralPath $scriptPath)) {
+        Show-StatusToast "No s'ha trobat el visualitzador: $scriptPath" 3
+        return
+    }
+    try {
+        if ($null -ne $script:runner.MusicPipe -and -not $script:runner.MusicPipe.IsRunning) {
+            $script:runner.MusicPipe.Start()
+        }
+        $hostExe = if ($PSVersionTable.PSEdition -eq "Core") { "pwsh.exe" } else { "powershell.exe" }
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $hostExe
+        $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`""
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $false
+
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        if ($null -ne $proc) {
+            [void]$script:launchedVisualizers.Add($proc)
+            Show-StatusToast "Visualitzador engegat: $([System.IO.Path]::GetFileName($scriptPath))" 2
+        }
+    }
+    catch {
+        Show-StatusToast "Error engegant visualitzador: $($_.Exception.Message)" 3
+    }
+}
+
+function Populate-VisualizersMenu([System.Windows.Forms.ToolStripMenuItem]$menu) {
+    $menu.DropDownItems.Clear()
+
+    $miPipeToggle = New-Object System.Windows.Forms.ToolStripMenuItem("Named Pipe MusicVis actiu")
+    $miPipeToggle.Checked = ($null -ne $script:runner.MusicPipe -and $script:runner.MusicPipe.IsRunning)
+    $miPipeToggle.Add_Click({
+        param($s, $e)
+        if ($null -eq $script:runner.MusicPipe) { return }
+        if ($script:runner.MusicPipe.IsRunning) {
+            $script:runner.MusicPipe.Stop()
+            $s.Checked = $false
+            Show-StatusToast "Named Pipe MusicVis aturat" 2
+        }
+        else {
+            $script:runner.MusicPipe.Start()
+            $s.Checked = $true
+            Show-StatusToast "Named Pipe MusicVis actiu" 2
+        }
+    })
+    [void]$menu.DropDownItems.Add($miPipeToggle)
+    [void]$menu.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+
+    $visDir = Join-Path $script:appDir "visualizers"
+    if (-not (Test-Path -LiteralPath $visDir)) {
+        $none = New-Object System.Windows.Forms.ToolStripMenuItem("(Carpeta visualizers no trobada)")
+        $none.Enabled = $false
+        [void]$menu.DropDownItems.Add($none)
+        return
+    }
+
+    $scripts = @(Get-ChildItem -LiteralPath $visDir -Filter "*.ps1" -File | Sort-Object Name)
+    if ($scripts.Count -eq 0) {
+        $empty = New-Object System.Windows.Forms.ToolStripMenuItem("(Cap visualitzador .ps1 a visualizers/)")
+        $empty.Enabled = $false
+        [void]$menu.DropDownItems.Add($empty)
+        return
+    }
+
+    foreach ($sc in $scripts) {
+        $label = ([System.IO.Path]::GetFileNameWithoutExtension($sc.Name)).Replace('&', '&&')
+        $item = New-Object System.Windows.Forms.ToolStripMenuItem("Llancar: $label")
+        $item.Tag = $sc.FullName
+        $item.Add_Click({
+            param($s, $e)
+            Start-ExternalVisualizer ([string]$s.Tag)
+        })
+        [void]$menu.DropDownItems.Add($item)
+    }
+}
 
 $mDev = New-Object System.Windows.Forms.ToolStripMenuItem("&Dev")
 $miDevVram   = New-Object System.Windows.Forms.ToolStripMenuItem("Visor VRAM, Tilemaps i CRAM CGB");     $miDevVram.ShortcutKeys   = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D1
@@ -97,6 +178,14 @@ $miDevOam    = New-Object System.Windows.Forms.ToolStripMenuItem("Inspector OAM 
 $miDevCheat  = New-Object System.Windows.Forms.ToolStripMenuItem("Cercador RAM i Cheats");               $miDevCheat.ShortcutKeys  = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::D7
 $miDevSym    = New-Object System.Windows.Forms.ToolStripMenuItem("Carregar simbols (.sym)...")
 $script:miDevTrace = New-Object System.Windows.Forms.ToolStripMenuItem("Trace Logger CPU a fitxer...")
+$miDevSgbDiag = New-Object System.Windows.Forms.ToolStripMenuItem("Diagnostic Super Game Boy (Paquets)...")
+$mVisLauncher = New-Object System.Windows.Forms.ToolStripMenuItem("&Visualitzadors musicals")
+Populate-VisualizersMenu $mVisLauncher
+$mVisLauncher.Add_DropDownOpening({
+    param($s, $e)
+    Populate-VisualizersMenu $s
+})
+
 $script:miLayerBg  = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Background");          $script:miLayerBg.Checked  = $true
 $script:miLayerWin = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Window");              $script:miLayerWin.Checked = $true
 $script:miLayerObj = New-Object System.Windows.Forms.ToolStripMenuItem("Capa PPU: Sprites (OBJ)");       $script:miLayerObj.Checked = $true
@@ -104,7 +193,8 @@ $miDevAll = New-Object System.Windows.Forms.ToolStripMenuItem("Obrir totes les e
 $mDev.DropDownItems.AddRange(@(
     $miDevVram, $miDevSerial, $miDevScope, (New-Object System.Windows.Forms.ToolStripSeparator),
     $miDevCpu, $miDevHex, (New-Object System.Windows.Forms.ToolStripSeparator),
-    $miDevOam, $miDevCheat, $miDevSym, $script:miDevTrace, (New-Object System.Windows.Forms.ToolStripSeparator),
+    $miDevOam, $miDevCheat, $miDevSym, $script:miDevTrace, $miDevSgbDiag, $mVisLauncher,
+    (New-Object System.Windows.Forms.ToolStripSeparator),
     $script:miLayerBg, $script:miLayerWin, $script:miLayerObj, (New-Object System.Windows.Forms.ToolStripSeparator),
     $miDevAll
 ))
@@ -256,6 +346,9 @@ $miDevOam.Add_Click({ Show-OamInspector })
 $miDevCheat.Add_Click({ Show-CheatSearcher })
 $miDevSym.Add_Click({ Load-SymFileDialog })
 $script:miDevTrace.Add_Click({ Toggle-CpuTraceLogger })
+$miDevSgbDiag.Add_Click({
+    [System.Windows.Forms.MessageBox]::Show($script:emu.GetSgbDiagnosticText(), "Diagnostic Super Game Boy", "OK", "Information") | Out-Null
+})
 $script:miLayerBg.Add_Click({ $script:emu.LayerBg = -not $script:emu.LayerBg; Sync-PpuLayerChecks })
 $script:miLayerWin.Add_Click({ $script:emu.LayerWin = -not $script:emu.LayerWin; Sync-PpuLayerChecks })
 $script:miLayerObj.Add_Click({ $script:emu.LayerObj = -not $script:emu.LayerObj; Sync-PpuLayerChecks })
@@ -458,8 +551,16 @@ $script:form.Add_FormClosing({
     $script:uiTimer.Stop()
     $script:runner.Stop()
     $script:emu.StopTrace()
+    if ($null -ne $script:runner.MusicPipe) { $script:runner.MusicPipe.Dispose() }
     Save-BatteryRam $false
     Save-UserConfig
+
+    foreach ($p in $script:launchedVisualizers) {
+        try {
+            if ($null -ne $p -and -not $p.HasExited) { $p.CloseMainWindow() | Out-Null }
+        }
+        catch {}
+    }
 
     foreach ($w in @($script:vramForm, $script:serialForm, $script:scopeForm, $script:cpuForm, $script:hexForm, $script:oamForm, $script:cheatForm)) {
         if ($null -ne $w -and -not $w.IsDisposed) { $w.Close(); $w.Dispose() }
@@ -467,6 +568,7 @@ $script:form.Add_FormClosing({
 })
 
 $script:form.Add_FormClosed({
+    if ($null -ne $script:runner) { $script:runner.Dispose() }
     $script:audio.Dispose()
     $script:canvas.Dispose()
     [GbCgbV9Dev.NativeMethods]::timeEndPeriod(1) | Out-Null

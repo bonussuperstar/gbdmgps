@@ -9,6 +9,10 @@ namespace GbCgbV9Dev
 {
     public class EmulatorRunner
     {
+        private ApuMusicPipeServer musicPipe = new ApuMusicPipeServer();
+        public ApuMusicPipeServer MusicPipe { get { return musicPipe; } }
+        private uint musicPipeFrameCounter = 0;
+
         private readonly Emulator emu;
         private readonly GbCanvas canvas;
         private readonly WaveOutPlayer audio;
@@ -16,6 +20,7 @@ namespace GbCgbV9Dev
         private Thread thread;
         private volatile bool running;
         private int paintPending;
+
 
         public volatile bool Paused = false, KeyboardTurbo = false, ActiveTurbo = false, VSync = true, FrameBlend = true;
         public volatile int CurrentFps = 0;
@@ -40,6 +45,16 @@ namespace GbCgbV9Dev
         {
             running = false;
             if (thread != null && thread.IsAlive) thread.Join(500);
+        }
+
+        public void Dispose()
+        {
+            Stop();
+            if (musicPipe != null)
+            {
+                musicPipe.Dispose();
+                musicPipe = null;
+            }
         }
 
         private void CopyActiveFrameToCanvas()
@@ -124,6 +139,10 @@ namespace GbCgbV9Dev
                     }
                     RequestRepaint();
                     if (Paused) continue;
+                    if (MusicPipe != null && MusicPipe.IsClientConnected && emu.Audio != null)
+                    {
+                        MusicPipe.PublishFrame(emu.Audio.BuildMusicTelemetry(musicPipeFrameCounter++, unchecked((uint)Environment.TickCount)));
+                    }
                     if (VSync) NativeMethods.DwmFlush(); else Thread.Sleep(1);
                     nextFrameMs = sw.Elapsed.TotalMilliseconds;
                 }
@@ -136,6 +155,11 @@ namespace GbCgbV9Dev
                     frames++;
                     RequestRepaint();
                     if (emu.BreakTriggered) { Paused = true; continue; }
+
+                    if (MusicPipe != null && MusicPipe.IsClientConnected && emu.Audio != null)
+                    {
+                        MusicPipe.PublishFrame(emu.Audio.BuildMusicTelemetry(musicPipeFrameCounter++, unchecked((uint)Environment.TickCount)));
+                    }
 
                     nextFrameMs += FrameMs;
                     double now = sw.Elapsed.TotalMilliseconds;
