@@ -1,4 +1,4 @@
-﻿# ==============================================================================
+# ==============================================================================
 # ui/01-Config.ps1 (v9-CGB - GbCgbV9Dev)
 # Inicialitzacio del nucli, paletes DMG, estat global i persistencia JSON
 # Codi creat per Gemini
@@ -32,7 +32,7 @@ $script:stateSlot = 1
 $script:paletteIndex = 0
 $script:recentRoms = @()
 $script:mRecent = $null
-$script:baseStatusText = "Arrossega una ROM .gb/.gbc o ves a Arxiu -> Obrir ROM"
+$script:baseStatusText = "Arrossega una ROM .gb/.gbc/.zip o ves a Arxiu -> Obrir ROM"
 $script:toastUntil = [DateTime]::MinValue
 $script:isShuttingDown = $false
 $script:lastHandledBreakReason = ""
