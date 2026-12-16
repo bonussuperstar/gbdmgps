@@ -40,3 +40,8 @@ Desktop.ini
 *.swp
 *.bak
 *.tmp
+
+# Carpeta de compilació i executables generats
+/dist/
+dist/
+*.exe

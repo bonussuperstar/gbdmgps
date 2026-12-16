@@ -15,20 +15,42 @@ New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 $outPs1 = Join-Path $distDir "GameBoyCGB_Dev_Single.ps1"
 $outExe = Join-Path $distDir "GameBoyCGB_Dev.exe"
 
-# 1. Recull tot el codi C# de core\*.cs
+# 1. Recull tot el codi C# de core\*.cs agrupant tots els 'using' a la capçalera
 $csFiles = Get-ChildItem -Path (Join-Path $rootDir "core") -Filter "*.cs" | Sort-Object Name
 if ($csFiles.Count -eq 0) {
     throw "No s'han trobat fitxers .cs dins de core\"
 }
 
-$csMerged = New-Object System.Text.StringBuilder
+$usingSet  = New-Object System.Collections.Generic.HashSet[string]
+$usingList = New-Object System.Collections.Generic.List[string]
+$csBodies  = New-Object System.Text.StringBuilder
+
 foreach ($f in $csFiles) {
-    [void]$csMerged.AppendLine("// --- $($f.Name) ---")
-    [void]$csMerged.AppendLine([System.IO.File]::ReadAllText($f.FullName, [System.Text.Encoding]::UTF8))
-    [void]$csMerged.AppendLine()
+    [void]$csBodies.AppendLine("// --- $($f.Name) ---")
+    $lines = [System.IO.File]::ReadAllLines($f.FullName, [System.Text.Encoding]::UTF8)
+    foreach ($line in $lines) {
+        # Detecta només directives 'using Namespace;' sense tocar blocs 'using (...)' dins dels mètodes
+        if ($line -match '^\s*using\s+(?:static\s+)?[A-Za-z0-9_.]+(?:\s*=\s*[A-Za-z0-9_.<>]+)?\s*;\s*$') {
+            $cleanUsing = $line.Trim()
+            if ($usingSet.Add($cleanUsing)) {
+                [void]$usingList.Add($cleanUsing)
+            }
+        }
+        else {
+            [void]$csBodies.AppendLine($line)
+        }
+    }
+    [void]$csBodies.AppendLine()
 }
 
-# 2. Recull els mòduls UI en ordre numèric (01-Config.ps1, 02-RomAndSaves.ps1, ..., 10-MainForm.ps1)
+$csMerged = New-Object System.Text.StringBuilder
+foreach ($u in $usingList) {
+    [void]$csMerged.AppendLine($u)
+}
+[void]$csMerged.AppendLine()
+[void]$csMerged.Append($csBodies.ToString())
+
+# 2. Recull els mòduls UI en ordre numèric
 $uiFiles = Get-ChildItem -Path (Join-Path $rootDir "ui") -Filter "*.ps1" | Sort-Object Name
 $uiMerged = New-Object System.Text.StringBuilder
 foreach ($f in $uiFiles) {
@@ -41,13 +63,11 @@ foreach ($f in $uiFiles) {
 $mainPath = Join-Path $rootDir "GameBoyCGB_Dev.ps1"
 $mainText = [System.IO.File]::ReadAllText($mainPath, [System.Text.Encoding]::UTF8)
 
-# Elimina línies que carreguen fitxers de core\ o ui\ dinàmicament
 $mainLines = $mainText -split "\r?\n" | Where-Object {
     $_ -notmatch '(\\core\\|/core/|\\ui\\|/ui/|Get-ChildItem.*core|Get-ChildItem.*ui|Add-Type\s+-TypeDefinition\s+\$cs)'
 }
 $cleanMain = ($mainLines -join "`r`n")
 
-# Assegura compatibilitat de rutes externes (com visualizers\) dins d'un .exe PS2EXE
 $cleanMain = $cleanMain.Replace(
     '$PSScriptRoot',
     '([System.AppDomain]::CurrentDomain.BaseDirectory.TrimEnd("\"))'
