@@ -1,12 +1,12 @@
 # ==============================================================================
 # ui\05-Dev-Scope.ps1
-# Oscil-loscopi APU en C# (25 FPS) amb Histograma Wave RAM 16B i Estereo L/R
+# Oscil-loscopi APU en C# (2x2) + Histograma Wave RAM + Estereo + Mute Real
 # ==============================================================================
 
 $script:scopeForm   = $null
 $script:scopeCanvas = $null
 
-$csharpScopeControlV3 = @"
+$csharpScopeControlV6 = @"
 using System;
 using System.Diagnostics;
 using System.Drawing;
@@ -17,7 +17,7 @@ using System.Windows.Forms;
 
 namespace GbDevScope
 {
-    public sealed class ApuStereoScopeV3Control : PictureBox
+    public sealed class ApuStereoScopeV6Control : PictureBox
     {
         private object _emuRef;
         private object _audioRef;
@@ -29,6 +29,14 @@ namespace GbDevScope
         private bool _readTakesUshort;
         private byte[] _directMemory;
         private readonly object[] _argBox = new object[1];
+
+        // Control de Mute real sobre $script:emu.Audio
+        private MethodInfo _audioMuteMethod;
+        private bool _audioMuteMethodInverted; // true = SetChannelMute(ch, muted), false = SetChannelEnabled(ch, enabled)
+        private readonly MemberInfo[] _audioChMember = new MemberInfo[4];
+        private bool _audioChMemberInverted;
+        private bool[] _audioChBoolArray;
+        private bool _audioChArrayInverted;
 
         // Enllac directe a la Wave RAM de 16 bytes dins $script:emu.Audio
         private object _waveTarget;
@@ -45,7 +53,7 @@ namespace GbDevScope
         private readonly Stopwatch _throttler = Stopwatch.StartNew();
         private long _lastRenderMs;
 
-        // Estat visual
+        // Estat visual i d'estat de canals (true = actiu/audible, false = aturat i mutejat)
         private bool _paused;
         private double _timeScale = 1.0;
         private double _phase;
@@ -65,8 +73,8 @@ namespace GbDevScope
         private readonly float[] _waveNorm = new float[32];
         private readonly StringBuilder _hexSb = new StringBuilder(64);
 
-        // Buffers preassignats (zero allocacions a OnPaint)
-        private const int MaxSamples = 220;
+        // Buffers preassignats
+        private const int MaxSamples = 240;
         private readonly PointF[] _ptsBuf  = new PointF[MaxSamples];
         private readonly PointF[] _lPtsBuf = new PointF[MaxSamples];
         private readonly PointF[] _rPtsBuf = new PointF[MaxSamples];
@@ -78,7 +86,6 @@ namespace GbDevScope
         private readonly SolidBrush _leftBrush;
         private readonly SolidBrush _rightBrush;
         private readonly SolidBrush _barActiveBrush;
-        private readonly SolidBrush _barIdleBrush;
         private readonly SolidBrush _dimBrush;
         private readonly SolidBrush _lblBrush;
         private readonly SolidBrush _waveHexBrush;
@@ -87,7 +94,6 @@ namespace GbDevScope
         private readonly Pen _byteSepPen;
         private readonly Pen _borderPen;
         private readonly Pen _peakPen;
-        private readonly Pen _barCapPen;
         private readonly Pen[] _chPens;
         private readonly Pen _leftWavePen;
         private readonly Pen _rightWavePen;
@@ -106,7 +112,7 @@ namespace GbDevScope
             set { _timeScale = (value > 0.1) ? value : 1.0; }
         }
 
-        public ApuStereoScopeV3Control()
+        public ApuStereoScopeV6Control()
         {
             this.DoubleBuffered = true;
             this.ResizeRedraw = true;
@@ -118,7 +124,6 @@ namespace GbDevScope
             _leftBrush      = new SolidBrush(Color.FromArgb(0, 212, 238));
             _rightBrush     = new SolidBrush(Color.FromArgb(245, 72, 156));
             _barActiveBrush = new SolidBrush(Color.FromArgb(255, 195, 55));
-            _barIdleBrush   = new SolidBrush(Color.FromArgb(175, 135, 45));
             _dimBrush       = new SolidBrush(Color.FromArgb(44, 51, 66));
             _lblBrush       = new SolidBrush(Color.FromArgb(220, 230, 246));
             _waveHexBrush   = new SolidBrush(Color.FromArgb(255, 210, 95));
@@ -128,7 +133,6 @@ namespace GbDevScope
             _byteSepPen = new Pen(Color.FromArgb(36, 44, 62), 1.0f);
             _borderPen  = new Pen(Color.FromArgb(52, 64, 88), 1.0f);
             _peakPen    = new Pen(Color.White, 2.0f);
-            _barCapPen  = new Pen(Color.FromArgb(255, 245, 185), 1.5f);
 
             _chPens = new Pen[]
             {
@@ -150,6 +154,14 @@ namespace GbDevScope
             {
                 _emuRef = emu;
                 _bindingChecked = false;
+                if (emu != null && _audioRef == null)
+                {
+                    MemberInfo am = FindMember(emu.GetType(), "Audio", "Apu", "APU");
+                    object aObj = GetMemberValue(emu, am);
+                    if (aObj != null) _audioRef = aObj;
+                }
+                EnsureBindings();
+                ApplyAllChannelMutes();
             }
         }
 
@@ -158,19 +170,34 @@ namespace GbDevScope
             if (index >= 0 && index < 4)
             {
                 _chEnabled[index] = enabled;
+                EnsureBindings();
+                ApplyChannelMuteToAudio(index, enabled);
                 this.Invalidate();
+            }
+        }
+
+        public void RestoreAllChannels()
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                _chEnabled[i] = true;
+                ApplyChannelMuteToAudio(i, true);
             }
         }
 
         public void UpdateFromApu(object audio)
         {
-            if (_paused || this.IsDisposed || !this.Visible) return;
+            if (this.IsDisposed || !this.Visible) return;
 
             if (!object.ReferenceEquals(_audioRef, audio))
             {
                 _audioRef = audio;
                 _bindingChecked = false;
+                EnsureBindings();
+                ApplyAllChannelMutes();
             }
+
+            if (_paused) return;
 
             long now = _throttler.ElapsedMilliseconds;
             if ((now - _lastRenderMs) < 38) return;
@@ -202,6 +229,22 @@ namespace GbDevScope
             FieldInfo f = m as FieldInfo;
             if (f != null) return f.GetValue(target);
             return null;
+        }
+
+        private static void SetMemberBool(object target, MemberInfo m, bool val)
+        {
+            if (target == null || m == null) return;
+            PropertyInfo p = m as PropertyInfo;
+            if (p != null && p.CanWrite)
+            {
+                p.SetValue(target, val, null);
+                return;
+            }
+            FieldInfo f = m as FieldInfo;
+            if (f != null)
+            {
+                f.SetValue(target, val);
+            }
         }
 
         private static MethodInfo FindByteReader(object obj, out bool takesUshort)
@@ -257,6 +300,113 @@ namespace GbDevScope
             return null;
         }
 
+        private void BindAudioMuteControls()
+        {
+            _audioMuteMethod = null;
+            _audioChBoolArray = null;
+            for (int i = 0; i < 4; i++) _audioChMember[i] = null;
+
+            if (_audioRef == null) return;
+            Type at = _audioRef.GetType();
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+            // 1. Cerca metodes (int ch, bool state)
+            string[] enableMethods = new string[] { "SetChannelEnabled", "EnableChannel", "SetChEnabled" };
+            for (int i = 0; i < enableMethods.Length; i++)
+            {
+                MethodInfo m = at.GetMethod(enableMethods[i], flags, null, new Type[] { typeof(int), typeof(bool) }, null);
+                if (m != null) { _audioMuteMethod = m; _audioMuteMethodInverted = false; return; }
+            }
+            string[] muteMethods = new string[] { "SetChannelMute", "SetChannelMuted", "MuteChannel", "SetMute" };
+            for (int i = 0; i < muteMethods.Length; i++)
+            {
+                MethodInfo m = at.GetMethod(muteMethods[i], flags, null, new Type[] { typeof(int), typeof(bool) }, null);
+                if (m != null) { _audioMuteMethod = m; _audioMuteMethodInverted = true; return; }
+            }
+
+            // 2. Cerca propietats o camps individuals per canal (ex: Ch1Enabled, Channel1Enabled, Ch1Muted, etc.)
+            string[] enableTemplates = new string[] { "Ch{0}Enabled", "Channel{0}Enabled", "EnableCh{0}", "EnableChannel{0}", "Ch{0}On", "Channel{0}On", "Ch{0}Unmuted" __EXTRA_ENABLE__ };
+            for (int t = 0; t < enableTemplates.Length; t++)
+            {
+                string name1 = enableTemplates[t].Contains("{0}") ? string.Format(enableTemplates[t], 1) : enableTemplates[t];
+                MemberInfo m1 = FindMember(at, name1);
+                if (m1 != null)
+                {
+                    _audioChMember[0] = m1;
+                    _audioChMember[1] = FindMember(at, enableTemplates[t].Contains("{0}") ? string.Format(enableTemplates[t], 2) : name1.Replace("1", "2"));
+                    _audioChMember[2] = FindMember(at, enableTemplates[t].Contains("{0}") ? string.Format(enableTemplates[t], 3) : name1.Replace("1", "3"));
+                    _audioChMember[3] = FindMember(at, enableTemplates[t].Contains("{0}") ? string.Format(enableTemplates[t], 4) : name1.Replace("1", "4"));
+                    _audioChMemberInverted = false;
+                    return;
+                }
+            }
+
+            string[] muteTemplates = new string[] { "Ch{0}Muted", "Channel{0}Muted", "Ch{0}Mute", "Channel{0}Mute", "MuteCh{0}", "MuteChannel{0}", "UserMute{0}", "DebugMute{0}" __EXTRA_MUTE__ };
+            for (int t = 0; t < muteTemplates.Length; t++)
+            {
+                string name1 = muteTemplates[t].Contains("{0}") ? string.Format(muteTemplates[t], 1) : muteTemplates[t];
+                MemberInfo m1 = FindMember(at, name1);
+                if (m1 != null)
+                {
+                    _audioChMember[0] = m1;
+                    _audioChMember[1] = FindMember(at, muteTemplates[t].Contains("{0}") ? string.Format(muteTemplates[t], 2) : name1.Replace("1", "2"));
+                    _audioChMember[2] = FindMember(at, muteTemplates[t].Contains("{0}") ? string.Format(muteTemplates[t], 3) : name1.Replace("1", "3"));
+                    _audioChMember[3] = FindMember(at, muteTemplates[t].Contains("{0}") ? string.Format(muteTemplates[t], 4) : name1.Replace("1", "4"));
+                    _audioChMemberInverted = true;
+                    return;
+                }
+            }
+
+            // 3. Cerca arrays bool[4] (ex: ChannelEnabled, ChMuted, Muted)
+            string[] enableArrays = new string[] { "ChannelEnabled", "ChEnabled", "EnabledChannels" };
+            for (int i = 0; i < enableArrays.Length; i++)
+            {
+                bool[] arr = GetMemberValue(_audioRef, FindMember(at, enableArrays[i])) as bool[];
+                if (arr != null && arr.Length >= 4) { _audioChBoolArray = arr; _audioChArrayInverted = false; return; }
+            }
+            string[] muteArrays = new string[] { "ChannelMuted", "ChMuted", "ChannelMute", "MutedChannels", "Muted" };
+            for (int i = 0; i < muteArrays.Length; i++)
+            {
+                bool[] arr = GetMemberValue(_audioRef, FindMember(at, muteArrays[i])) as bool[];
+                if (arr != null && arr.Length >= 4) { _audioChBoolArray = arr; _audioChArrayInverted = true; return; }
+            }
+        }
+
+        private void ApplyChannelMuteToAudio(int ch, bool enabled)
+        {
+            if (_audioRef == null || ch < 0 || ch >= 4) return;
+            try
+            {
+                if (_audioMuteMethod != null)
+                {
+                    bool argVal = _audioMuteMethodInverted ? !enabled : enabled;
+                    _audioMuteMethod.Invoke(_audioRef, new object[] { ch, argVal });
+                    return;
+                }
+                if (_audioChMember[ch] != null)
+                {
+                    bool propVal = _audioChMemberInverted ? !enabled : enabled;
+                    SetMemberBool(_audioRef, _audioChMember[ch], propVal);
+                    return;
+                }
+                if (_audioChBoolArray != null && _audioChBoolArray.Length > ch)
+                {
+                    _audioChBoolArray[ch] = _audioChArrayInverted ? !enabled : enabled;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void ApplyAllChannelMutes()
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                ApplyChannelMuteToAudio(i, _chEnabled[i]);
+            }
+        }
+
         private void EnsureBindings()
         {
             if (_bindingChecked) return;
@@ -267,6 +417,8 @@ namespace GbDevScope
             _directMemory = null;
             _waveTarget = null;
             _waveMember = null;
+
+            BindAudioMuteControls();
 
             object[] candidates = new object[] { _audioRef, _emuRef };
             for (int i = 0; i < candidates.Length; i++)
@@ -436,7 +588,7 @@ namespace GbDevScope
             Graphics g = e.Graphics;
             int w = this.ClientSize.Width;
             int h = this.ClientSize.Height;
-            if (w < 140 || h < 260) return;
+            if (w < 240 || h < 240) return;
 
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Color.FromArgb(10, 13, 20));
@@ -505,30 +657,26 @@ namespace GbDevScope
             double denom = normL + normR;
             double balance = (denom > 0.001) ? ((normR - normL) / denom) : 0.0;
 
-            // Distribucio vertical:
-            // - 5 pistes d'oscil-loscopi a dalt (CH1, CH2, CH3, CH4, Stereo L/R)
-            // - Bloc separat 1: Histograma de 32 columnes de Wave RAM (76 px)
-            // - Bloc separat 2: Panell de balanc estereo L/R i NR50/NR51 (58 px)
-            int waveHistH   = 76;
-            int stereoPanH  = 58;
-            int bottomTotal = waveHistH + stereoPanH + 18;
-            int lanesAreaH  = h - bottomTotal - 8;
-            int laneH       = Math.Max(28, (lanesAreaH - 20) / 5);
+            int stereoPanH = 58;
+            int waveHistH  = 74;
+            int yStereoPan = h - stereoPanH - 6;
+            int yWaveHist  = yStereoPan - waveHistH - 5;
+            int lanesAreaH = yWaveHist - 8 - 5;
+            int rowH       = Math.Max(36, (lanesAreaH - 10) / 3);
 
-            int waveX   = 16;
-            int waveW   = Math.Max(80, w - 32);
-            int samples = Math.Min(MaxSamples, Math.Max(64, waveW / 2));
+            int colW  = (w - 22) / 2;
+            int col0X = 8;
+            int col1X = 8 + colW + 6;
 
             string[] dutyNames = new string[] { "12.5%", "25%", "50%", "75%" };
             string[] lvl3Names = new string[] { "Mut", "100%", "50%", "25%" };
 
             string[] titles = new string[]
             {
-                string.Format("CH1 POLS+SWEEP | {0:N1} Hz | Duty {1} | Vol {2}/15", f1, dutyNames[d1], vol1),
-                string.Format("CH2 POLS       | {0:N1} Hz | Duty {1} | Vol {2}/15", f2, dutyNames[d2], vol2),
-                string.Format("CH3 ONA (WAVE) | {0:N1} Hz | Nivell {1}", f3, lvl3Names[lvl3]),
-                string.Format("CH4 SOROLL     | {0:N0} Hz | LFSR {1} | Vol {2}/15", f4, narrow4 ? "7-bit" : "15-bit", vol4),
-                "MESCLA ESTEREO | L (SO2 Cian) vs R (SO1 Magenta)"
+                _chEnabled[0] ? string.Format("CH1 POLS+SWP | {0:N1}Hz | D:{1} | V:{2}", f1, dutyNames[d1], vol1) : "CH1 POLS+SWP | [MUTE]",
+                _chEnabled[1] ? string.Format("CH2 POLS     | {0:N1}Hz | D:{1} | V:{2}", f2, dutyNames[d2], vol2) : "CH2 POLS     | [MUTE]",
+                _chEnabled[2] ? string.Format("CH3 WAVE RAM | {0:N1}Hz | Niv:{1}", f3, lvl3Names[lvl3])         : "CH3 WAVE RAM | [MUTE]",
+                _chEnabled[3] ? string.Format("CH4 SOROLL   | {0:N0}Hz | {1} | V:{2}", f4, narrow4 ? "7b" : "15b", vol4) : "CH4 SOROLL   | [MUTE]"
             };
 
             double cyc1 = Math.Max(1.0, Math.Min(24.0, f1 / 90.0));
@@ -538,25 +686,30 @@ namespace GbDevScope
             double thr2 = DutyThreshold(d2);
             uint phaseSeed = (uint)(_phase * 12345.0);
 
-            int yStereo = 8 + 4 * (laneH + 5);
-            float midStereo = yStereo + laneH * 0.58f;
-            float ampStereo = laneH * 0.34f;
-            float ampScale  = laneH * 0.30f;
+            float ampScale = rowH * 0.30f;
 
-            // 1. Dibuixa les 4 pistes d'oscil-loscopi dels canals
+            // 1. Dibuixa els 4 canals en graella 2x2 (CH1|CH2 a dalt, CH3|CH4 a sota)
             for (int ch = 0; ch < 4; ch++)
             {
-                int ly = 8 + ch * (laneH + 5);
-                g.FillRectangle(_cardBrush, 8, ly, w - 16, laneH);
-                g.DrawRectangle(_borderPen, 8, ly, w - 16, laneH);
+                int gridCol = ch & 1;
+                int gridRow = ch >> 1;
+                int bx = (gridCol == 0) ? col0X : col1X;
+                int by = 8 + gridRow * (rowH + 5);
 
-                float midY = ly + laneH * 0.62f;
-                g.DrawLine(_gridPen, waveX, midY, waveX + waveW, midY);
-                g.DrawString(titles[ch], _fontTitle, (acts[ch] && _chEnabled[ch]) ? _lblBrush : _mutedBrush, 14, ly + 3);
+                g.FillRectangle(_cardBrush, bx, by, colW, rowH);
+                g.DrawRectangle(_borderPen, bx, by, colW, rowH);
 
-                for (int s = 0; s < samples; s++)
+                int chWaveX   = bx + 8;
+                int chWaveW   = Math.Max(40, colW - 16);
+                int chSamples = Math.Min(MaxSamples, Math.Max(48, chWaveW / 2));
+                float midY    = by + rowH * 0.62f;
+
+                g.DrawLine(_gridPen, chWaveX, midY, chWaveX + chWaveW, midY);
+                g.DrawString(titles[ch], _fontTitle, (acts[ch] && _chEnabled[ch]) ? _lblBrush : _mutedBrush, bx + 6, by + 3);
+
+                for (int s = 0; s < chSamples; s++)
                 {
-                    double u = ((double)s / samples) * _timeScale;
+                    double u = ((double)s / chSamples) * _timeScale;
                     double val = 0.0;
 
                     if (acts[ch] && _chEnabled[ch])
@@ -583,57 +736,93 @@ namespace GbDevScope
                         }
                     }
 
-                    float px = waveX + ((float)s / (samples - 1)) * waveW;
+                    float px = chWaveX + ((float)s / (chSamples - 1)) * chWaveW;
                     _ptsBuf[s] = new PointF(px, midY - (float)(val * ampScale));
-
-                    if (ch == 0)
-                    {
-                        _lPtsBuf[s] = new PointF(px, (float)(toL[0] ? val * gainL : 0.0));
-                        _rPtsBuf[s] = new PointF(px, (float)(toR[0] ? val * gainR : 0.0));
-                    }
-                    else
-                    {
-                        if (toL[ch]) _lPtsBuf[s].Y += (float)(val * gainL);
-                        if (toR[ch]) _rPtsBuf[s].Y += (float)(val * gainR);
-                    }
                 }
 
-                DrawPolyline(g, _chPens[ch], _ptsBuf, samples);
+                DrawPolyline(g, _chPens[ch], _ptsBuf, chSamples);
             }
 
-            // 2. Dibuixa la 5a pista: Mescla Estereo L vs R
-            for (int s = 0; s < samples; s++)
+            // 2. Dibuixa la fila 2 a amplada completa: Mescla Estereo L vs R
+            int yStereo     = 8 + 2 * (rowH + 5);
+            int stWaveX     = 16;
+            int stWaveW     = Math.Max(80, w - 32);
+            int stSamples   = Math.Min(MaxSamples, Math.Max(64, stWaveW / 2));
+            float midStereo = yStereo + rowH * 0.60f;
+            float ampStereo = rowH * 0.33f;
+
+            for (int s = 0; s < stSamples; s++)
             {
-                float ml = Math.Max(-1.0f, Math.Min(1.0f, _lPtsBuf[s].Y * 0.45f));
-                float mr = Math.Max(-1.0f, Math.Min(1.0f, _rPtsBuf[s].Y * 0.45f));
-                _lPtsBuf[s].Y = midStereo - ml * ampStereo;
-                _rPtsBuf[s].Y = midStereo - mr * ampStereo;
+                double u = ((double)s / stSamples) * _timeScale;
+
+                double v1 = 0.0;
+                if (act1 && _chEnabled[0])
+                {
+                    double ph = (u * cyc1 + _phase * 0.35) % 1.0;
+                    v1 = ((ph < thr1) ? 1.0 : -1.0) * amp1;
+                }
+
+                double v2 = 0.0;
+                if (act2 && _chEnabled[1])
+                {
+                    double ph = (u * cyc2 + _phase * 0.28) % 1.0;
+                    v2 = ((ph < thr2) ? 1.0 : -1.0) * amp2;
+                }
+
+                double v3 = 0.0;
+                if (act3 && _chEnabled[2])
+                {
+                    int wIdx = ((int)((u * cyc3 + _phase * 0.22) * 32.0)) & 31;
+                    v3 = _waveNorm[wIdx] * amp3;
+                }
+
+                double v4 = 0.0;
+                if (act4 && _chEnabled[3])
+                {
+                    uint hVal = unchecked((uint)s * 1103515245u + phaseSeed);
+                    v4 = (((hVal >> 16) & 1u) == 1u ? 0.85 : -0.85) * amp4;
+                }
+
+                double mixL = 0.0, mixR = 0.0;
+                if (toL[0]) mixL += v1 * gainL;
+                if (toL[1]) mixL += v2 * gainL;
+                if (toL[2]) mixL += v3 * gainL;
+                if (toL[3]) mixL += v4 * gainL;
+
+                if (toR[0]) mixR += v1 * gainR;
+                if (toR[1]) mixR += v2 * gainR;
+                if (toR[2]) mixR += v3 * gainR;
+                if (toR[3]) mixR += v4 * gainR;
+
+                float ml = Math.Max(-1.0f, Math.Min(1.0f, (float)(mixL * 0.45)));
+                float mr = Math.Max(-1.0f, Math.Min(1.0f, (float)(mixR * 0.45)));
+                float px = stWaveX + ((float)s / (stSamples - 1)) * stWaveW;
+
+                _lPtsBuf[s] = new PointF(px, midStereo - ml * ampStereo);
+                _rPtsBuf[s] = new PointF(px, midStereo - mr * ampStereo);
             }
 
-            g.FillRectangle(_cardBrush, 8, yStereo, w - 16, laneH);
-            g.DrawRectangle(_borderPen, 8, yStereo, w - 16, laneH);
-            g.DrawLine(_gridPen, waveX, midStereo, waveX + waveW, midStereo);
-            g.DrawString(titles[4], _fontTitle, _lblBrush, 14, yStereo + 3);
-            DrawPolyline(g, _leftWavePen, _lPtsBuf, samples);
-            DrawPolyline(g, _rightWavePen, _rPtsBuf, samples);
+            g.FillRectangle(_cardBrush, 8, yStereo, w - 16, rowH);
+            g.DrawRectangle(_borderPen, 8, yStereo, w - 16, rowH);
+            g.DrawLine(_gridPen, stWaveX, midStereo, stWaveX + stWaveW, midStereo);
+            g.DrawString("MESCLA ESTEREO | L (SO2 Cian) vs R (SO1 Magenta)", _fontTitle, _lblBrush, 14, yStereo + 3);
+            DrawPolyline(g, _leftWavePen, _lPtsBuf, stSamples);
+            DrawPolyline(g, _rightWavePen, _rPtsBuf, stSamples);
 
             // 3. Bloc separat: Histograma de 32 columnes de Wave RAM ($FF30-$FF3F)
-            int yWaveHist = h - stereoPanH - waveHistH - 12;
-            DrawWaveRamHistogram(g, w, yWaveHist, waveHistH, act3 && _chEnabled[2]);
+            DrawWaveRamHistogram(g, w, yWaveHist, waveHistH);
 
             // 4. Bloc separat: Panell inferior de balanc estereo L/R i NR50/NR51/NR52
-            int yStereoPan = h - stereoPanH - 6;
             DrawStereoPanel(g, w, yStereoPan, stereoPanH, volL, volR, normL, normR, balance, acts, toL, toR);
         }
 
-        private void DrawWaveRamHistogram(Graphics g, int w, int y, int panelH, bool ch3Active)
+        private void DrawWaveRamHistogram(Graphics g, int w, int y, int panelH)
         {
             g.FillRectangle(_cardBrush, 8, y, w - 16, panelH);
             g.DrawRectangle(_borderPen, 8, y, w - 16, panelH);
 
-            g.DrawString("WAVE RAM ($FF30-$FF3F) | 32 Mostres (0..15)", _fontTitle, ch3Active ? _lblBrush : _waveHexBrush, 14, y + 4);
+            g.DrawString("WAVE RAM ($FF30-$FF3F) | 32 Mostres (0..15)", _fontTitle, _waveHexBrush, 14, y + 4);
 
-            // Bolcat hexadecimal dels 16 bytes a la dreta de la capcalera
             if (w >= 540)
             {
                 _hexSb.Length = 0;
@@ -645,13 +834,11 @@ namespace GbDevScope
                 g.DrawString(_hexSb.ToString(), _fontSmall, _waveHexBrush, w - 342, y + 5);
             }
 
-            // Area de dibuix de les 32 columnes
             int chartX = 34;
             int chartY = y + 21;
             int chartW = Math.Max(96, w - 48);
             int chartH = panelH - 27;
 
-            // Etiquetes d'escala vertical (15, 8, 0) i linies horitzontals de graella
             g.DrawString("15", _fontSmall, _mutedBrush, 13, chartY - 3);
             g.DrawString("0",  _fontSmall, _mutedBrush, 18, chartY + chartH - 9);
             g.DrawLine(_gridPen, chartX, chartY, chartX + chartW, chartY);
@@ -659,36 +846,29 @@ namespace GbDevScope
             g.DrawLine(_gridPen, chartX, chartY + chartH, chartX + chartW, chartY + chartH);
 
             float slotW = (float)chartW / 32.0f;
-            float gap   = Math.Max(1.0f, Math.Min(3.0f, slotW * 0.22f));
-            float barW  = Math.Max(2.0f, slotW - gap);
-            SolidBrush fillBrush = ch3Active ? _barActiveBrush : _barIdleBrush;
+            int gap     = Math.Max(1, Math.Min(3, (int)Math.Round(slotW * 0.22f)));
 
-            // Dibuix sense suavitzat per a columnes rectangulars nitides
             SmoothingMode prevMode = g.SmoothingMode;
             g.SmoothingMode = SmoothingMode.None;
 
             for (int i = 0; i < 32; i++)
             {
-                float bx = chartX + i * slotW + (gap * 0.5f);
+                int x0 = chartX + (int)Math.Round(i * slotW);
+                int x1 = chartX + (int)Math.Round((i + 1) * slotW);
 
-                // Separador subtil cada 2 columnes (1 byte = 2 nibbles)
                 if (i > 0 && (i % 2) == 0)
                 {
-                    float sepX = chartX + i * slotW;
-                    g.DrawLine(_byteSepPen, sepX, chartY, sepX, chartY + chartH);
+                    g.DrawLine(_byteSepPen, x0, chartY, x0, chartY + chartH);
                 }
 
-                // Fons de la columna (capacitat maxima 15)
-                g.FillRectangle(_trackBrush, bx, chartY, barW, chartH);
-
-                // Altura proporcional al valor de 4 bits (0..15)
                 int val = _waveNibbles[i];
                 if (val > 0)
                 {
-                    float barH = (val / 15.0f) * chartH;
-                    float by   = chartY + chartH - barH;
-                    g.FillRectangle(fillBrush, bx, by, barW, barH);
-                    g.DrawLine(_barCapPen, bx, by, bx + barW - 1.0f, by);
+                    int barW = Math.Max(2, (x1 - x0) - gap);
+                    int bx   = x0 + (gap / 2);
+                    int barH = Math.Max(1, (int)Math.Round((val / 15.0f) * chartH));
+                    int by   = chartY + chartH - barH;
+                    g.FillRectangle(_barActiveBrush, bx, by, barW, barH);
                 }
             }
 
@@ -756,11 +936,12 @@ namespace GbDevScope
             {
                 int cx = matX + (i * cellW);
                 int cy = y + 24;
-                g.DrawString("CH" + (i + 1), _fontSmall, acts[i] ? _lblBrush : _mutedBrush, cx, cy);
+                bool activeAndUnmuted = acts[i] && _chEnabled[i];
+                g.DrawString("CH" + (i + 1), _fontSmall, activeAndUnmuted ? _lblBrush : _mutedBrush, cx, cy);
 
                 int boxY = cy + 14;
-                g.FillRectangle(toL[i] ? _leftBrush : _dimBrush, cx, boxY, 16, 11);
-                g.FillRectangle(toR[i] ? _rightBrush : _dimBrush, cx + 19, boxY, 16, 11);
+                g.FillRectangle((toL[i] && _chEnabled[i]) ? _leftBrush : _dimBrush, cx, boxY, 16, 11);
+                g.FillRectangle((toR[i] && _chEnabled[i]) ? _rightBrush : _dimBrush, cx + 19, boxY, 16, 11);
                 g.DrawString("L", _fontSmall, _bgBrush, cx + 3, boxY - 1);
                 g.DrawString("R", _fontSmall, _bgBrush, cx + 22, boxY - 1);
             }
@@ -771,11 +952,9 @@ namespace GbDevScope
             if (disposing)
             {
                 _bgBrush.Dispose(); _cardBrush.Dispose(); _trackBrush.Dispose();
-                _leftBrush.Dispose(); _rightBrush.Dispose();
-                _barActiveBrush.Dispose(); _barIdleBrush.Dispose();
+                _leftBrush.Dispose(); _rightBrush.Dispose(); _barActiveBrush.Dispose();
                 _dimBrush.Dispose(); _lblBrush.Dispose(); _waveHexBrush.Dispose(); _mutedBrush.Dispose();
-                _gridPen.Dispose(); _byteSepPen.Dispose(); _borderPen.Dispose();
-                _peakPen.Dispose(); _barCapPen.Dispose();
+                _gridPen.Dispose(); _byteSepPen.Dispose(); _borderPen.Dispose(); _peakPen.Dispose();
                 for (int i = 0; i < _chPens.Length; i++) _chPens[i].Dispose();
                 _leftWavePen.Dispose(); _rightWavePen.Dispose();
                 _fontTitle.Dispose(); _fontSmall.Dispose();
@@ -786,8 +965,10 @@ namespace GbDevScope
 }
 "@
 
-if (-not ([System.Management.Automation.PSTypeName]'GbDevScope.ApuStereoScopeV3Control').Type) {
-    Add-Type -TypeDefinition $csharpScopeControlV3 -Language CSharp -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing")
+$csharpScopeControlV6 = $csharpScopeControlV6.Replace("__EXTRA_ENABLE__", $extraEnableCSharp).Replace("__EXTRA_MUTE__", $extraMuteCSharp)
+
+if (-not ([System.Management.Automation.PSTypeName]'GbDevScope.ApuStereoScopeV6Control').Type) {
+    Add-Type -TypeDefinition $csharpScopeControlV6 -Language CSharp -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing")
 }
 
 function Show-DevScope {
@@ -797,9 +978,9 @@ function Show-DevScope {
     }
 
     $form = New-Object System.Windows.Forms.Form
-    $form.Text = "GbCgbV9Dev - Oscil-loscopi APU (Histograma Wave RAM + Estereo)"
-    $form.ClientSize = New-Object System.Drawing.Size(680, 580)
-    $form.MinimumSize = New-Object System.Drawing.Size(480, 460)
+    $form.Text = "GbCgbV9Dev - Oscil-loscopi APU (2x2 Canals + Histograma Wave RAM + Estereo)"
+    $form.ClientSize = New-Object System.Drawing.Size(740, 520)
+    $form.MinimumSize = New-Object System.Drawing.Size(520, 420)
     $form.StartPosition = "Manual"
     $form.BackColor = [System.Drawing.Color]::FromArgb(255, 10, 13, 20)
     $form.ForeColor = [System.Drawing.Color]::White
@@ -808,11 +989,13 @@ function Show-DevScope {
         $form.Location = New-Object System.Drawing.Point(($script:form.Right + 8), $script:form.Top)
     }
 
-    $canvas = New-Object GbDevScope.ApuStereoScopeV3Control
+    $canvas = New-Object GbDevScope.ApuStereoScopeV6Control
     $canvas.Dock = [System.Windows.Forms.DockStyle]::Fill
     if ($null -ne $script:emu) {
         $canvas.SetCoreReference($script:emu)
     }
+
+    $script:scopeTip = New-Object System.Windows.Forms.ToolTip
 
     $topBar = New-Object System.Windows.Forms.Panel
     $topBar.Dock = [System.Windows.Forms.DockStyle]::Top
@@ -822,38 +1005,48 @@ function Show-DevScope {
 
     $btnPause = New-Object System.Windows.Forms.Button
     $btnPause.Text = "Pausa"
-    $btnPause.Size = New-Object System.Drawing.Size(68, 22)
+    $btnPause.Size = New-Object System.Drawing.Size(74, 22)
     $btnPause.Location = New-Object System.Drawing.Point(8, 5)
     $btnPause.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
     $btnPause.ForeColor = [System.Drawing.Color]::Cyan
+    $script:scopeTip.SetToolTip($btnPause, "Congela o repren el dibuix de les ones i l'histograma")
     $btnPause.Add_Click({
-        $canvas.Paused = -not $canvas.Paused
-        $btnPause.Text = if ($canvas.Paused) { "Reprendre" } else { "Pausa" }
+        if ($null -ne $script:scopeCanvas -and -not $script:scopeCanvas.IsDisposed) {
+            $script:scopeCanvas.Paused = -not $script:scopeCanvas.Paused
+            $this.Text = if ($script:scopeCanvas.Paused) { "Reprendre" } else { "Pausa" }
+        }
     })
     $topBar.Controls.Add($btnPause)
 
     $cmbZoom = New-Object System.Windows.Forms.ComboBox
     $cmbZoom.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
-    [void]$cmbZoom.Items.AddRange(@("Zoom 1x", "Zoom 2x", "Zoom 4x"))
+    [void]$cmbZoom.Items.AddRange(@("Temps 1x", "Temps 2x", "Temps 4x"))
     $cmbZoom.SelectedIndex = 0
-    $cmbZoom.Size = New-Object System.Drawing.Size(78, 22)
-    $cmbZoom.Location = New-Object System.Drawing.Point(82, 5)
+    $cmbZoom.Size = New-Object System.Drawing.Size(86, 22)
+    $cmbZoom.Location = New-Object System.Drawing.Point(88, 5)
+    $script:scopeTip.SetToolTip($cmbZoom, "Base de temps horitzontal: 1x (detall d'ona), 2x o 4x (mostra mes cicles alhora)")
     $cmbZoom.Add_SelectedIndexChanged({
-        $canvas.TimeScale = switch ($cmbZoom.SelectedIndex) { 1 { 2.0 } 2 { 4.0 } default { 1.0 } }
-        $canvas.Invalidate()
+        if ($null -ne $script:scopeCanvas -and -not $script:scopeCanvas.IsDisposed) {
+            $script:scopeCanvas.TimeScale = switch ($this.SelectedIndex) { 1 { 2.0 } 2 { 4.0 } default { 1.0 } }
+            $script:scopeCanvas.Invalidate()
+        }
     })
     $topBar.Controls.Add($cmbZoom)
 
+    $chLabels = @("CH1 (Pols 1)", "CH2 (Pols 2)", "CH3 (Ona)", "CH4 (Soroll)")
     for ($i = 0; $i -lt 4; $i++) {
         $chk = New-Object System.Windows.Forms.CheckBox
         $chk.Text = "CH$($i + 1)"
         $chk.Checked = $true
         $chk.AutoSize = $true
-        $chk.Location = New-Object System.Drawing.Point((176 + $i * 54), 7)
+        $chk.Location = New-Object System.Drawing.Point((186 + $i * 54), 7)
         $chk.Tag = $i
+        $script:scopeTip.SetToolTip($chk, "Activa o silencia (mute) l'audio real i l'animacio de $($chLabels[$i])")
         $chk.Add_CheckedChanged({
             param($s, $e)
-            $canvas.SetChannelEnabled([int]$s.Tag, $s.Checked)
+            if ($null -ne $script:scopeCanvas -and -not $script:scopeCanvas.IsDisposed) {
+                $script:scopeCanvas.SetChannelEnabled([int]$s.Tag, $s.Checked)
+            }
         })
         $topBar.Controls.Add($chk)
     }
@@ -862,6 +1055,10 @@ function Show-DevScope {
     $canvas.BringToFront()
 
     $form.Add_FormClosed({
+        if ($null -ne $script:scopeCanvas -and -not $script:scopeCanvas.IsDisposed) {
+            $script:scopeCanvas.RestoreAllChannels()
+        }
+        if ($null -ne $script:scopeTip) { $script:scopeTip.Dispose(); $script:scopeTip = $null }
         $script:scopeCanvas = $null
         $script:scopeForm   = $null
     })
