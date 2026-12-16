@@ -1,261 +1,219 @@
-# Guia Tècnica Pas a Pas: Emulador de Game Boy DMG i Game Boy Color en PowerShell (`v9-CGB`)
+# Guia Tècnica i d'Arquitectura — GbCgbV9Dev
 
-![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207%2B-5391FE?logo=powershell&logoColor=white)
-![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows&logoColor=white)
-![Hardware](https://img.shields.io/badge/Hardware-DMG--01%20%7C%20CGB-88C070)
-![Core](https://img.shields.io/badge/Core-C%23%20via%20Add--Type-68217A)
-![AI Generated](https://img.shields.io/badge/AI%20Generated-Gemini-8E75B2?logo=googlegemini&logoColor=white)
-
-Aquest manual desglossa l'arquitectura modular i el codi font de `GameBoyCGB_Dev.ps1` (`GbCgbV9Dev`) perquè puguis entendre, depurar i ampliar un emulador complet de **Game Boy (DMG-01)** i **Game Boy Color (CGB)** amb 7 eines de desenvolupament i zero dependències externes.
-
-> **Nota d'autoria:** El codi d'aquest projecte i aquesta guia tècnica han estat creats per **Gemini**.
+Documentació tècnica de referència de l'emulador **Nintendo Game Boy (DMG)** i **Game Boy Color (CGB)** escrit en **C#** i **PowerShell**. Detalla el disseny híbrid del nucli d'emulació, la comunicació entre processos mitjançant *Named Pipes* (protocol binari `GBMV`), l'arquitectura dels visualitzadors externs accelerats per **Direct3D 9** i el sistema de càrrega de cartutxos comprimits en `.zip` amb persistència externa.
 
 ---
 
-## Índex
+## 1. Arquitectura Híbrida: Nucli Compilat en C# i Capa Modular en PowerShell
 
-1. [Arquitectura híbrida i modular (`core/` + `ui/` + `Build-SingleFile`)](#1-arquitectura-híbrida-i-modular-core--ui--build-singlefile)
-2. [El cor del sistema: fils i sincronització (`EmulatorRunner`)](#2-el-cor-del-sistema-fils-i-sincronització-emulatorrunner)
-3. [El bus de memòria, bancs CGB (`VBK`/`SVBK`), MBC i RTC](#3-el-bus-de-memòria-bancs-cgb-vbksvbk-mbc-i-rtc)
-4. [La CPU Sharp SM83 i el mode de doble velocitat (`KEY1`)](#4-la-cpu-sharp-sm83-i-el-mode-de-doble-velocitat-key1)
-5. [Timers, port sèrie i entrada combinada (Teclat + XInput)](#5-timers-port-sèrie-i-entrada-combinada-teclat--xinput)
-6. [La PPU DMG/CGB, CRAM RGB555 i GDMA/HDMA](#6-la-ppu-dmgcgb-cram-rgb555-i-gdmahdma)
-7. [L'APU, `waveOut` i el Control Dinàmic de Freqüència](#7-lapu-waveout-i-el-control-dinàmic-de-freqüència)
-8. [Save States (`GBST v3`), `.sav` amb RTC de 48 bytes i JSON](#8-save-states-gbst-v3-sav-amb-rtc-de-48-bytes-i-json)
-9. [Eines per a desenvolupadors adaptades a Game Boy Color](#9-eines-per-a-desenvolupadors-adaptades-a-game-boy-color)
-10. [La capa WinForms en PowerShell i flux de compilació](#10-la-capa-winforms-en-powershell-i-flux-de-compilació)
-11. [Possibles ampliacions futures](#11-possibles-ampliacions-futures)
+L'emulació precisa d'una Game Boy Color exigeix sincronitzar la CPU SM83, la PPU per línia d'escombrat (*scanline*), el sintetitzador d'àudio de 4 canals (APU) i els controladors de bancs de memòria (MBC) dins d'una finestra temporal estricta de **16,74 ms per fotograma** (~59,7275 Hz).
 
----
+### 1.1 Per què dividir el projecte entre C# (`core\`) i PowerShell (`ui\`)?
 
-## 1. Arquitectura híbrida i modular (`core/` + `ui/` + `Build-SingleFile`)
+* **Velocitat d'execució de codi IL natiu:** En mode normal (DMG), la CPU opera a **4,194304 MHz** (70.224 cicles T per fotograma); en mode de doble velocitat CGB (`KEY1`, registre `0xFF4D`), puja a **8,388608 MHz** (140.448 cicles T per fotograma). Executar aquest bucle en PowerShell pur implicaria una sobrecàrrega d'interpretació de l'AST per cada instrucció. En compilar `core\*.cs` al vol mitjançant `Add-Type`, el compilador de C# genera codi IL optimitzat pel JIT de .NET que completa un fotograma sencer en menys de **2 ms**.
+* **Gestió de memòria sense assignacions per fotograma:** El nucli treballa directament sobre matrius planes d'enters i bytes (`byte[]` per a ROM/WRAM/VRAM/OAM i `int[]` de 160×144 = 23.040 píxels ARGB32 per al *framebuffer*), evitant la creació d'objectes gestionats dins del bucle crític.
+* **Desenvolupament àgil de les eines `Dev`:** Tota la interfície WinForms, els diàlegs de fitxers i els inspectors de maquinari (`ui\01-Config.ps1` a `ui\10-MainForm.ps1`) es mantenen en PowerShell modular, permetent modificar formularis, dreceres o visualitzacions de memòria sense recompilar cap llibreria externa.
 
-La CPU Sharp SM83 corre a **4,194304 MHz** en mode DMG i a **8,388608 MHz** en mode de doble velocitat CGB (~70.224 cicles base per fotograma). Per mantenir velocitat nativa sense dependències externes:
+### 1.2 Mapa de responsabilitats per capa
 
-* **Nucli C# dividit en `core/*.cs`:** `GameBoyCGB_Dev.ps1` compila tots els fitxers `.cs` en un únic ensamblat JIT mitjançant `Add-Type -Path`. La classe principal fa servir `public partial class Emulator` repartida en 6 fitxers (`Core`, `Cgb`, `Cpu`, `Ppu`, `SaveState`, `Debug`), facilitant l'edició amb IntelliSense i sense superar unes poques centenes de línies per fitxer.
-* **Capa WinForms modular a `ui/*.ps1`:** el carregador executa `01-Config.ps1` fins a `10-MainForm.ps1` en ordre alfabètic mitjançant *dot-sourcing* (`. $file.FullName`), compartint totes les variables `$script:*` i funcions en un únic àmbit.
-* **Empaquetador `Build-SingleFile.ps1`:** quan cal distribuir un únic `.ps1` autònom o compilar a `.exe` amb `ps2exe`, fusiona tots els `core/*.cs` (deduplicant automàticament els `using`) i concatena `ui/*.ps1` dins de `dist/GameBoyCGB_Dev_Standalone.ps1`.
+| Capa / Fitxer | Tecnologia | Funció tècnica |
+| :--- | :--- | :--- |
+| `GameBoyCGB_Dev.ps1` | PowerShell | Punt d'entrada. Llegeix i compila `core\*.cs` en memòria amb `Add-Type`, carrega en ordre els mòduls `ui\*.ps1` i arrenca el bucle principal. |
+| `core\` (CPU / MMU) | C# (.NET) | Decodificació completa del joc d'instruccions SM83 (incloent-hi prefix `0xCB`), gestió d'interrupcions (`IE`/`IF`), temporitzadors (`DIV`, `TIMA`, `TMA`, `TAC`), DMA OAM i HDMA/GDMA de CGB. |
+| `core\` (PPU) | C# (.NET) | Renderitzat línia a línia (Modes 0, 1, 2 i 3), 2 bancs de VRAM CGB (`VBK`), paletes RGB555 (`BCPS`/`BCPD`, `OCPS`/`OCPD`), prioritat de *sprites* i finestra (*Window*). |
+| `core\` (APU) | C# (.NET) | Síntesi estèreo a **44.100 Hz** dels 4 canals de so (Pols 1 amb *sweep*, Pols 2, Ona programable amb *Wave RAM* i Soroll LFSR) i control de volum mestre. |
+| `core\` (MBC) | C# (.NET) | Paginació de ROM i SRAM per a cartutxos **ROM-Only**, **MBC1**, **MBC3** (amb rellotge en temps real RTC de 5 registres) i **MBC5** (fins a 8 MB de ROM). |
+| `core\ApuMusicPipe.cs` | C# (.NET) | Servidor de *Named Pipe* asíncron (`\\.\pipe\GbCgbV9Dev_MusicVis`) que emet trames binàries de 128 bytes amb l'estat instantani de l'APU. |
+| `ui\01-Config.ps1` | PowerShell | Persistència de configuració, escala de finestra, paletes DMG personalitzades i historial de ROMs recents. |
+| `ui\02-RomAndSaves.ps1` | PowerShell | Càrrega de cartutxos (`.gb`, `.gbc`, `.sgb`, `.zip`), extracció en memòria i gestió de fitxers externs (`.sav`, `.sym`, `.cht`). |
+| `ui\03` a `ui\08` | PowerShell | Inspectors en temps real de VRAM/Tilemaps, Oscil·loscopi APU, Desensamblador/Depurador CPU i Taula OAM. |
+| `ui\10-MainForm.ps1` | PowerShell | Finestra principal, captura de teclat, *Drag & Drop*, control del *pipe* musical i descoberta dinàmica de plugins a `visualizers\`. |
+| `visualizers\*.ps1` | PowerShell + D3D9 | Clients externs independents que llegeixen el *pipe* musical i renderitzen gràfics 3D/2D accelerats per Direct3D 9. |
 
-```mermaid
-flowchart LR
-    subgraph LOADER["GameBoyCGB_Dev.ps1 (Carregador)"]
-        INIT[Add-Type -Path core/*.cs<br/>Dot-sourcing ui/*.ps1]
-    end
+### 1.3 Sincronització Àudio/Vídeo (`EmulatorRunner` i `GbCanvas`)
 
-    subgraph PS["ui/ · Capa PowerShell (Fil UI / WinForms)"]
-        UI[10-MainForm · Menús DMG/CGB i Recents]
-        CFG[01-Config / 02-RomAndSaves · JSON, .sav+RTC, .st*]
-        DEV[03..09 · 7 Finestres Dev: VRAM+CRAM, Sèrie, Scope, CPU, Hex, OAM, Cheats]
-        DEVT[devTimer 50 ms / uiTimer 500 ms]
-    end
-
-    subgraph CS["core/ · Nucli C# compilat (GbCgbV9Dev)"]
-        RUN[EmulatorRunner - Fil dedicat]
-        PAD[XInputReader]
-        EMU[Emulator partial: Core + Cgb + Cpu + Ppu + SaveState + Debug]
-        APU[Apu: 4 Canals + Ring Buffers Scope]
-        WAV[WaveOutPlayer - winmm.dll]
-        CAN[GbCanvas + VRAM/Tilemap/CgbPalette/OAM/Scope Canvases]
-    end
-
-    INIT --> PS
-    INIT --> CS
-    UI -->|SetKey / Pause / Opcions CGB| EMU
-    PAD -->|Poll| RUN
-    RUN -->|RunFrame| EMU
-    EMU -->|Step baseCycles| APU
-    APU -->|PushSample| WAV
-    RUN -->|BeginInvoke| CAN
-    DEVT -->|Snapshots 20 Hz| EMU
-    DEVT -->|Scope 20 Hz| APU
-    DEV -->|Step / BP / WP / Poke / Cheats 8B| EMU
-    CFG -->|LoadRom / SaveState v3 / .sym| EMU
-```
+* **Ritme governat pel rellotge del sistema:** `EmulatorRunner` avança la CPU en blocs de cicles per fotograma i bolca el *framebuffer* resultant sobre `GbCanvas` (un control WinForms amb `DoubleBuffered` i interpolació *Nearest-Neighbor* per conservar els píxels nítids en qualsevol factor d'escala).
+* **Acoblament amb el *Named Pipe*:** Un cop completat cada fotograma de vídeo (~60 Hz), `EmulatorRunner` invoca el servidor `ApuMusicPipe` perquè publiqui l'estat actual dels 4 canals de l'APU abans d'iniciar el fotograma següent.
 
 ---
 
-## 2. El cor del sistema: fils i sincronització (`EmulatorRunner`)
+## 2. Subsistema d'Àudio i Telemetria per *Named Pipes* (Protocol `GBMV`)
 
-Executar l'emulador amb `System.Windows.Forms.Timer` causa *judder* per la granularitat de ~15,6 ms de `WM_TIMER`. `EmulatorRunner` resol l'estabilitat de vídeo i temps amb sis mecanismes:
+Per evitar que el renderitzat de visualitzacions complexes competeixi amb el fil d'interfície WinForms o introdueixi latència en el mesclador d'àudio, l'emulador exporta la telemetria del xip de so cap a processos externs mitjançant un **Named Pipe local de Windows**.
 
-1. **Fil dedicat (`ThreadPriority.AboveNormal`):** desacobla l'emulació del fil UI.
-2. **Rellotge d'alta resolució:** `timeBeginPeriod(1)` (`winmm.dll`) + `System.Diagnostics.Stopwatch`.
-3. **VSync via `DwmFlush()`:** sincronitza amb el compositor d'escriptori de Windows preservant els **59,7275 FPS** exactes en monitors de 60, 120 o 144 Hz.
-4. **Repintat sense col·lapse (`Interlocked.Exchange`):** evita acumular crides `BeginInvoke` pendents quan l'usuari arrossega finestres.
-5. **Aturada immediata per depuració:** després de cada `RunFrame`, si `emu.BreakTriggered` és cert, el bucle pausa automàticament i el `devTimer` porta al davant el Depurador de CPU.
-6. **Cadenats separats:** `emuLock` (estat CPU/memòria/PPU/CGB/depuració), `frameLock` (`frontBuffer`), `keyLock` (teclat + XInput) i `serialLock` (port sèrie).
+### 2.1 Arquitectura del servidor (`core\ApuMusicPipe.cs`)
+
+* **Identificador del canal:** `\\.\pipe\GbCgbV9Dev_MusicVis` (obert des de .NET com a `"GbCgbV9Dev_MusicVis"`).
+* **Mode d'operació:** `PipeDirection.Out`, `PipeTransmissionMode.Byte`, `PipeOptions.Asynchronous`.
+* **Disseny no bloquejant (Zero-Overhead):**
+  1. En iniciar-se, el servidor queda en espera asíncrona de connexions (`BeginWaitForConnection`) sense bloquejar el fil d'emulació.
+  2. A cada fotograma, si no hi ha cap client connectat (`!IsConnected`), el mètode de publicació retorna immediatament sense serialitzar ni bloquejar cap recurs.
+  3. Quan un visualitzador es connecta, el servidor escriu el paquet de **128 bytes** de manera asíncrona. Si el client es tanca bruscament (`IOException` o *pipe* trencat), el servidor tanca el flux actual i torna automàticament a l'estat d'escolta perquè es pugui obrir un altre visualitzador en qualsevol moment sense reiniciar l'emulador.
+
+### 2.2 Especificació binària de la trama `GBMV` v1 (128 bytes)
+
+Tots els camps multibyte s'empaqueten en ordre **Little-Endian**:
+
+| Offset | Mida | Tipus | Camp | Descripció i origen maquinari |
+| :--- | :--- | :--- | :--- | :--- |
+| `0x00` | 4 B | `char[4]` | `Magic` | Signatura fixa `"GBMV"` (`0x47, 0x42, 0x4D, 0x56`) per validar sincronia de trama. |
+| `0x04` | 4 B | `uint32` | `Version` | Versió del format de paquet (`1`). |
+| `0x08` | 4 B | `uint32` | `FrameCounter` | Comptador incremental de fotogrames emesos des de l'arrencada del nucli. |
+| `0x0C` | 1 B | `byte` | `NR50` | Volum mestre esquerre/dret (`0xFF24`). |
+| `0x0D` | 1 B | `byte` | `NR51` | Matriu de *panning* estèreo per canal (`0xFF25`). |
+| `0x0E` | 1 B | `byte` | `NR52` | Estat general de l'APU i màscara de canals actius (`0xFF26`, bits 0–3). |
+| `0x0F` | 1 B | `byte` | `Flags` | Bit 0: mode doble velocitat CGB (`KEY1` bit 7). |
+| `0x10` | 4 B | `float` | `Ch1FreqHz` | Freqüència real del Canal 1 (Pols + Sweep) en Hz. |
+| `0x14` | 2 B | `uint16` | `Ch1Period` | Valor brut d'11 bits dels registres `NR13`/`NR14` (0–2047). |
+| `0x16` | 1 B | `byte` | `Ch1Volume` | Volum instantani de l'envolupant del Canal 1 (0–15). |
+| `0x17` | 1 B | `byte` | `Ch1Duty` | Cicle de treball (`NR11` bits 6–7): `0`=12,5%, `1`=25%, `2`=50%, `3`=75%. |
+| `0x18` | 1 B | `byte` | `Ch1Active` | `1` si el Canal 1 està encès i amb DAC habilitat; `0` en cas contrari. |
+| `0x19` | 1 B | `byte` | `Ch1Trigger` | Pols de dispar (`1` en el fotograma en què s'escriu el bit 7 de `NR14`). |
+| `0x1A` | 6 B | `byte[6]` | `Ch1Pad` | Reservat / alineació de 16 bytes per al Canal 1. |
+| `0x20` | 4 B | `float` | `Ch2FreqHz` | Freqüència real del Canal 2 (Pols) en Hz. |
+| `0x24` | 2 B | `uint16` | `Ch2Period` | Valor brut d'11 bits dels registres `NR23`/`NR24` (0–2047). |
+| `0x26` | 1 B | `byte` | `Ch2Volume` | Volum instantani de l'envolupant del Canal 2 (0–15). |
+| `0x27` | 1 B | `byte` | `Ch2Duty` | Cicle de treball (`NR21` bits 6–7): `0`–`3`. |
+| `0x28` | 1 B | `byte` | `Ch2Active` | `1` si el Canal 2 està actiu; `0` en cas contrari. |
+| `0x29` | 1 B | `byte` | `Ch2Trigger` | Pols de dispar (`NR24` bit 7). |
+| `0x2A` | 6 B | `byte[6]` | `Ch2Pad` | Reservat / alineació de 16 bytes per al Canal 2. |
+| `0x30` | 4 B | `float` | `Ch3FreqHz` | Freqüència real del Canal 3 (Ona programable) en Hz. |
+| `0x34` | 2 B | `uint16` | `Ch3Period` | Valor brut d'11 bits dels registres `NR33`/`NR34` (0–2047). |
+| `0x36` | 1 B | `byte` | `Ch3Level` | Nivell de sortida (`NR32` bits 5–6): `0`=Mut, `1`=100%, `2`=50%, `3`=25%. |
+| `0x37` | 1 B | `byte` | `Ch3Active` | `1` si el Canal 3 està actiu i amb DAC (`NR30` bit 7); `0` en cas contrari. |
+| `0x38` | 1 B | `byte` | `Ch3Trigger` | Pols de dispar (`NR34` bit 7). |
+| `0x39` | 7 B | `byte[7]` | `Ch3Pad` | Reservat / alineació de 16 bytes per al Canal 3. |
+| `0x40` | 16 B | `byte[16]` | `WaveRam` | Còpia exacta dels 16 bytes de la taula d'ona (`0xFF30–0xFF3F`, 32 mostres de 4 bits). |
+| `0x50` | 4 B | `float` | `Ch4FreqHz` | Freqüència estimada del rellotge del generador de soroll LFSR en Hz. |
+| `0x54` | 1 B | `byte` | `Ch4Volume` | Volum instantani de l'envolupant del Canal 4 (0–15). |
+| `0x55` | 1 B | `byte` | `Ch4Narrow` | Amplada del registre de desplaçament (`NR43` bit 3): `0`=15 bits (soroll blanc), `1`=7 bits (to metàl·lic). |
+| `0x56` | 1 B | `byte` | `Ch4Active` | `1` si el Canal 4 està actiu; `0` en cas contrari. |
+| `0x57` | 1 B | `byte` | `Ch4Trigger` | Pols de dispar (`NR44` bit 7). |
+| `0x58` | 8 B | `byte[8]` | `Ch4Pad` | Reservat / alineació de 16 bytes per al Canal 4. |
+| `0x60` | 32 B | `byte[32]` | `Reserved` | Espai reservat a zero per a futures extensions del protocol. |
+
+### 2.3 Fórmules de conversió de freqüència utilitzades pel servidor
+
+A partir del període brut $x \in [0, 2047]$ escrit als registres de freqüència del maquinari:
+
+* **Canals 1 i 2 (Ona quadrada):**
+  $$f_{\text{pols}} = \frac{131072}{2048 - x}\text{ Hz}$$
+* **Canal 3 (Ona programable de 32 mostres):**
+  $$f_{\text{ona}} = \frac{65536}{2048 - x}\text{ Hz}$$
+* **Canal 4 (Soroll LFSR amb divisor $r$ i desplaçament $s$ de `NR43`):**
+  $$f_{\text{soroll}} = \frac{524288}{r \cdot 2^{s+1}}\text{ Hz} \quad (\text{amb } r = 0,5 \text{ quan el codi divisor és } 0)$$
 
 ---
 
-## 3. El bus de memòria, bancs CGB (`VBK`/`SVBK`), MBC i RTC
+## 3. Sistema de Visualitzadors Externs (`visualizers\`) i Direct3D 9
 
-La Sharp SM83 adreça un espai de **64 KB (`0x0000`–`0xFFFF`)**, ampliat en mode CGB mitjançant commutació de bancs interns a `Emulator.Core.cs` i `Emulator.Cgb.cs`:
+Els visualitzadors musicals viuen com a scripts independents dins de la carpeta `visualizers\`. Aquesta separació aporta tres avantatges clau:
 
-| Rang | Mida DMG | Mida CGB | Component i registre de banc |
-| :--- | :--- | :--- | :--- |
-| `0x0000` – `0x3FFF` | 16 KB | 16 KB | **ROM Banc 0** (capçalera `0x0143` identifica CGB: `0x80` híbrid, `0xC0` exclusiu). |
-| `0x4000` – `0x7FFF` | 16 KB | 16 KB | **ROM Banc N** (controlat per MBC1/2/3/5). |
-| `0x8000` – `0x9FFF` | 8 KB | **16 KB (2 bancs)** | **VRAM** — seleccionat per **`VBK` (`0xFF4F`)** bit 0. Banc 0: tiles + índexs; Banc 1: tiles extres + atributs de color. |
-| `0xA000` – `0xBFFF` | 8 KB | 8 KB | **ERAM / MBC3 RTC** — RAM del cartutx o registres RTC `0x08`–`0x0C`. |
-| `0xC000` – `0xCFFF` | 4 KB | 4 KB | **WRAM Banc 0** (sempre fix). |
-| `0xD000` – `0xDFFF` | 4 KB | **28 KB (Bancs 1–7)** | **WRAM Commutable** — seleccionat per **`SVBK` (`0xFF70`)** bits 0–2 (`0` mapeja al banc `1`). |
-| `0xE000` – `0xFDFF` | ~7,5 KB | ~7,5 KB | **Echo RAM** — mirall exacte de `WRAM0` (`0xE000–0xEFFF`) i del banc actiu `WRAMX` (`0xF000–0xFDFF`). |
-| `0xFE00` – `0xFE9F` | 160 B | 160 B | **OAM** (40 sprites × 4 bytes). |
-| `0xFF00` – `0xFF7F` | 128 B | 128 B | **Registres I/O** (DMG + CGB: `KEY1`, `VBK`, `HDMA1–5`, `BCPS/BCPD`, `OCPS/OCPD`, `SVBK`). |
-| `0xFF80` – `0xFFFE` | 127 B | 127 B | **HRAM** (accessible durant DMA). |
-| `0xFFFF` | 1 B | 1 B | **IE** (*Interrupt Enable*). |
+1. **Aïllament de procés i CPU:** Cada visualitzador s'executa en una instància separada de `powershell.exe` amb el seu propi bucle de missatges Win32 i fil de renderitzat. Si un visualitzador renderitza milers de vèrtexs o shaders pesats, l'emulador principal continua estable a 60 FPS.
+2. **Acceleració per maquinari amb Direct3D 9:** Els visualitzadors inclosos (com el **Mandala** i el **Túnel 3D**) defineixen en C# en línia les interfícies COM de `d3d9.dll` (`IDirect3D9`, `IDirect3DDevice9`) amb `D3DCREATE_HARDWARE_VERTEXPROCESSING`. Això permet dibuixar primitives 3D amb transformacions de matriu (Món, Vista, Projecció), *alpha blending* i canvis dinàmics de color directament a la GPU.
+3. **Descoberta dinàmica de plugins:** En desplegar el menú **Dev → Visualitzadors musicals** (`ui\10-MainForm.ps1`), l'esdeveniment `Add_DropDownOpening` escaneja en temps real tots els fitxers `*.ps1` de `visualizers\`. Pots afegir o modificar un visualitzador mentre l'emulador està obert i llançar-lo a l'instant sense reiniciar.
 
-### MBC3 Real-Time Clock (RTC)
+### 3.1 Mapeig d'àudio a geometria visual
 
-Els cartutxos `0x0F` i `0x10` (*Pokémon Or, Plata, Cristall*) mapegen 5 registres de rellotge (`0x08` segons, `0x09` minuts, `0x0A` hores, `0x0B` dies baix, `0x0C` dies alt + bit `Halt` + `Carry`) quan `ramBank` està entre `0x08` i `0x0C`.
-* Escriure la seqüència **`0x00` → `0x01`** a `0x6000`–`0x7FFF` congela una instantània consistent (`LatchRtc()`) després de calcular el temps transcorregut des de `rtcBaseUnixSec`.
-* Escriure a qualsevol registre RTC marca `ramDirty = true` perquè l'auto-desat en calent actualitzi el `.sav` al disc.
+Els visualitzadors transformen els camps de la trama `GBMV` en paràmetres visuals en temps real:
 
----
+* **Pols 1 i Pols 2 (`Ch1Volume`, `Ch2Volume`, `Ch1FreqHz`, `Ch2FreqHz`):** Modulen el radi, l'escala dels anells o la velocitat d'avanç de la càmera, mentre que la freqüència determina la tonalitat cromàtica (HSV → RGB).
+* **Canal 3 (`WaveRam`):** Les 32 mostres de 4 bits (valors `0`–`15`) s'utilitzen directament per deformar el contorn radial d'ones o malles poligonals segons la forma d'ona real que sona al joc.
+* **Canal 4 (`Ch4Volume`, `Ch4Trigger`):** Els cops de caixa o platets (*snare* / *hi-hat*) disparen esclats de lluminositat, vibració de càmera (*shake*) o rotacions sobtades.
 
-## 4. La CPU Sharp SM83 i el mode de doble velocitat (`KEY1`)
+### 3.2 Plantilla mínima per crear un nou visualitzador
 
-En arrencar (`ResetInternal`), el valor del registre **`A`** indica al programari el tipus de consola:
-* **DMG:** `A = 0x01`, `F = 0xB0`, `BC = 0x0013`, `DE = 0x00D8`, `HL = 0x014D`.
-* **CGB:** `A = 0x11`, `F = 0x80`, `BC = 0x0000`, `DE = 0xFF56`, `HL = 0x000D`.
+Desa qualsevol script `.ps1` dins de `visualizers\` seguint aquesta estructura bàsica de connexió i lectura de 128 bytes:
 
-### Commutació 4,19 MHz ↔ 8,38 MHz (`KEY1` + `STOP`)
+```powershell
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
 
-Quan un joc CGB escriu el bit 0 de **`KEY1` (`0xFF4D`)** i executa **`STOP` (`0x10`)**, `PerformSpeedSwitchIfArmed()` commuta `doubleSpeed`, desarma el bit 0 i reseteja `divCounter`.
+$pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", "GbCgbV9Dev_MusicVis", [System.IO.Pipes.PipeDirection]::In)
+Write-Host "Connectant a GbCgbV9Dev_MusicVis..."
+$pipe.Connect(5000)
 
-A diferència de la CPU i els Timers (`DIV`/`TIMA`), la **PPU, l'APU i el port sèrie continuen treballant a 4,19 MHz**. `StepSubsystems()` centralitza aquesta divisió tant a `RunFrame()` com a tots els *steps* del depurador:
+$buf = New-Object byte[] 128
+try {
+    while ($pipe.IsConnected) {
+        $read = 0
+        while ($read -lt 128) {
+            $n = $pipe.Read($buf, $read, 128 - $read)
+            if ($n -le 0) { break }
+            $read += $n
+        }
+        if ($read -lt 128) { break }
 
-```csharp
-private int StepSubsystems(int cpuCycles, bool dropAudioIfFull)
-{
-    totalCycles += cpuCycles;
-    UpdateTimers(cpuCycles); // 2x en doble velocitat
+        # Valida capçalera "GBMV"
+        $magic = [System.Text.Encoding]::ASCII.GetString($buf, 0, 4)
+        if ($magic -ne "GBMV") { continue }
 
-    int baseCycles = doubleSpeed ? (cpuCycles >> 1) : cpuCycles;
-    UpdateSerial(baseCycles);
-    UpdatePpu(baseCycles);   // Sempre 70.224 cicles base per fotograma
-    Audio.Step(baseCycles, dropAudioIfFull);
-    return baseCycles;
+        $frame   = [BitConverter]::ToUInt32($buf, 8)
+        $ch1Freq = [BitConverter]::ToSingle($buf, 16)
+        $ch1Vol  = $buf[22]
+        $ch2Vol  = $buf[38]
+        $ch4Vol  = $buf[84]
+
+        # Aquí s'actualitza l'escena gràfica (Direct3D 9 / GDI+)
+        if (($frame % 30) -eq 0) {
+            Write-Host ("Frame {0} | CH1: {1:N1} Hz (Vol {2}) | CH2 Vol: {3} | Noise Vol: {4}" -f $frame, $ch1Freq, $ch1Vol, $ch2Vol, $ch4Vol)
+        }
+    }
+}
+finally {
+    $pipe.Dispose()
 }
 ```
 
 ---
 
-## 5. Timers, port sèrie i entrada combinada (Teclat + XInput)
+## 4. Càrrega de ROMs Comprimides (`.zip`) i Persistència Externa
 
-* **Timers:** `DIV` (`0xFF04`) és el byte alt de `divCounter`; `TIMA` (`0xFF05`) incrementa segons `TAC` (`1024`, `16`, `64` o `256` cicles de CPU) i recarrega `TMA` (`0xFF06`) disparant IRQ `0x04`.
-* **Port sèrie (`0xFF01`/`0xFF02`):** en escriure `0x81` a `SC`, el byte de `SB` es captura dins `serialLog` (protegit per `serialLock`) i, passats 4.096 cicles base, finalitza la transferència retornant `0xFF` i disparant IRQ `0x08`.
-* **Joypad combinat:** les màscares actives a nivell baix del teclat (`kbDir`/`kbBtn`) i del comandament (`padDir`/`padBtn`) es fusionen amb `&` perquè convisquin sense anul·lar-se. `XInputReader` fa *fallback* (`xinput1_4` → `1_3` → `9_1_0`) i limita el re-escaneig a 1 Hz si no hi ha comandament.
+El gestor de cartutxos (`ui\02-RomAndSaves.ps1`) unifica la càrrega de ROMs descomprimides (`.gb`, `.gbc`, `.sgb`) i arxivades en `.zip` tant des del diàleg **Arxiu → Obrir ROM (.gb/.gbc/.zip)...** com mitjançant arrossegament directe (*Drag & Drop*) sobre la finestra principal.
 
----
+### 4.1 Flux d'extracció en memòria (`Get-RomBytes`)
 
-## 6. La PPU DMG/CGB, CRAM RGB555 i GDMA/HDMA
+1. **Detecció d'extensió:** Quan `Load-GbRom` rep una ruta, `Get-RomBytes` comprova si l'extensió és `.zip` (sense distingir majúscules o minúscules).
+2. **Inspecció d'entrades sense disc temporal:** Obre l'arxiu amb `[System.IO.Compression.ZipFile]::OpenRead($Path)` (assemblatge `System.IO.Compression.FileSystem`) i recorre `Entries` cercant la primera entrada amb extensió `.gb`, `.gbc` o `.sgb` i `Length -gt 0`. 3. **Bolcat a `MemoryStream`:** Obre el flux de l'entrada seleccionada, el copia a un `System.IO.MemoryStream` i retorna `$ms.ToArray()` (`byte[]`) al nucli C#. Tots els objectes `Stream` i `ZipArchive` s'alliberen dins de blocs `finally`, sense crear mai cap fitxer temporal ni modificar el `.zip` original.
 
-La PPU dibuixa **144 línies visibles** + **10 línies de VBlank** (154 × 456 = **70.224 cicles base/fotograma**).
+### 4.2 Inspecció de la capçalera del cartutx (`0x0100–0x014F`)
 
-```mermaid
-stateDiagram-v2
-    direction LR
-    [*] --> Mode2 : LY 0..143
-    Mode2 : Mode 2 - OAM Scan (80 cicles)
-    Mode3 : Mode 3 - Drawing (172 cicles)
-    Mode0 : Mode 0 - HBlank (204 cicles)
-    Mode1 : Mode 1 - VBlank (LY 144..153)
+Un cop obtingut l'array `byte[]` de la ROM, el nucli llegeix la capçalera interna de Nintendo per configurar el maquinari:
 
-    Mode2 --> Mode3 : 80 cicles
-    Mode3 --> Mode0 : 252 cicles (RenderScanline + StepHdmaHBlank)
-    Mode0 --> Mode2 : 456 cicles i LY < 144
-    Mode0 --> Mode1 : 456 cicles i LY == 144 (CommitFrame + IRQ)
-    Mode1 --> Mode2 : LY == 154 (LY = 0)
-```
+* **`0x0134–0x0143` (Títol):** Nom intern del joc en ASCII.
+* **`0x0143` (Flag CGB):** `0x80` indica cartutx híbrid compatible amb DMG i CGB; `0xC0` indica cartutx exclusiu de Game Boy Color.
+* **`0x0147` (Tipus de cartutx / MBC):** Selecciona el controlador de memòria (`0x00` ROM-Only, `0x01–0x03` MBC1, `0x0F–0x13` MBC3 amb RTC, `0x19–0x1E` MBC5).
+* **`0x0148` i `0x0149` (Mida ROM i SRAM):** Calcula el nombre de bancs de ROM de 16 KB i la mida de la memòria RAM de desat (8 KB, 32 KB, 64 KB o 128 KB).
 
-### Diferències clau del renderitzat CGB (`RenderScanlineCgb`)
+### 4.3 Resolució de fitxers auxiliars al costat del `.zip`
 
-1. **CRAM RGB555 i correcció LCD:** cada entrada de `bgPalRam[64]` i `objPalRam[64]` emmagatzema un color de 15 bits (`0bbbbbgggggrrrrr`). `RebuildCgbPaletteCaches()` precalcula `bgPalArgb[32]` i `objPalArgb[32]` aplicant opcionalment una matriu lineal que reprodueix els tons reals de la pantalla TFT reflectiva de la GBC en lloc dels colors RGB purs excessivament saturats.
-2. **Atributs de fons i finestra (VRAM Banc 1):** cada cel·la del *tilemap* llegeix un byte d'atributs a `vram[0x2000 + mapOff]` que determina paleta BG (`0–7`), banc de *tile* (`0`/`1`), *X-Flip*, *Y-Flip* i prioritat BG-sobre-OBJ (bit 7).
-3. **Prioritat d'sprites i `LCDC` bit 0:** en mode CGB els sprites **no s'ordenen per coordenada X** (mana sempre l'índex OAM `0..39`), i el bit 0 de `LCDC` no apaga el fons sinó que actua com a *master priority* (si és `0`, tots els sprites es dibuixen davant del fons).
-4. **GDMA i HDMA (`0xFF51`–`0xFF55`):**
-   * **GDMA (`HDMA5` bit 7 = `0`):** copia immediatament `((val & 0x7F) + 1) * 16` bytes cap al banc de VRAM actiu (o cancel·la un HDMA en curs).
-   * **HDMA (`HDMA5` bit 7 = `1`):** a cada transició a Mode 0 amb `ly < 144`, `StepHdmaHBlank()` transfereix 16 bytes fins a esgotar el comptador.
+Tot i que la ROM s'extreu en memòria RAM, la variable de sessió del cartutx conserva la ruta original del `.zip` (per exemple, `D:\ROMs\Zelda_DX.zip`). Totes les funcions de persistència i depuració resolen les rutes canviant únicament l'extensió del `.zip`:
 
-Per mantenir vídeo estable sense tremolors, `GbCanvas` pinta des d'un doble *buffer* sincronitzat a VBlank sobre un `Bitmap` fixat amb `GCHandleType.Pinned`, amb *LCD Ghosting* *bitwise* i escalat enter exacte.
+| Fitxer extern | Quan es crea / carrega | Contingut tècnic |
+| :--- | :--- | :--- |
+| `Zelda_DX.sav` | En carregar la ROM, desar partida o tancar l'emulador | Bolcat complet de la SRAM del cartutx. En cartutxos **MBC3** amb rellotge, afegeix al final els **48 bytes** d'estat del RTC (segons, minuts, hores, dies i marca de temps Unix). |
+| `Zelda_DX.sym` | Automàticament en carregar la ROM (si existeix) | Taula de símbols en format `BANC:ADREÇA ETIQUETA` (ex. `00:0150 Start`) utilitzada pel desensamblador CPU (`ui\06-Dev-Cpu.ps1`). |
+| `Zelda_DX.cht` | Automàticament en carregar la ROM o des de l'editor de trucs | Llista de codis GameShark (`01VVLLHH`) o GameGenie aplicats en temps real a cada fotograma. |
 
 ---
 
-## 7. L'APU, `waveOut` i el Control Dinàmic de Freqüència
+## 5. Eines de Depuració Integrades (Menú `Dev`)
 
-L'APU (`core/AudioAndInput.cs`) sintetitza els 4 canals coordinats per un *Frame Sequencer* a 512 Hz:
-* **CH1/CH2:** ones quadrades amb 4 cicles de treball, envoltant i *sweep* (CH1).
-* **CH3:** 32 mostres de 4 bits a `Wave RAM` (`0xFF30`–`0xFF3F`).
-* **CH4:** registre LFSR de 15 o 7 bits.
-* ***Boxcar downsampling* + filtre passa-alts d'1 pol:** redueix de 4,19 MHz a 44,1 kHz eliminant *aliasing* i *DC offset*.
-* **`WaveOutPlayer` (`CALLBACK_NULL`):** 6 buffers circulars *pinned* de 512 mostres estèreo sobre `winmm.dll` inspeccionant `WHDR_DONE`, amb Control Dinàmic de Freqüència (±1,5% segons `GetQueuedCount()`).
+Totes les finestres de depuració es construeixen de manera no modal sobre WinForms i s'actualitzen a intervals sincronitzats amb l'emulador:
 
----
-
-## 8. Save States (`GBST v3`), `.sav` amb RTC de 48 bytes i JSON
-
-### Format binari dels Save States (`.st1`–`.st5`)
-
-| Bloc | Versió | Contingut |
-| :--- | :---: | :--- |
-| **Capçalera** | `v1`+ | `"GBST"` + `int32` (`3`; carrega `1`, `2` i `3`) + *hash* FNV-1a de la ROM. |
-| **Estat DMG base** | `v1`+ | CPU, primers 8 KB VRAM/WRAM, ERAM, OAM, HRAM, IO, MBC, Timers, PPU, `frontBuffer` i APU. |
-| **Port Sèrie** | `v2`+ | `serialSb`, `serialSc`, `serialTransferring`, `serialCycles`. |
-| **Extensió CGB + RTC** | `v3` | VRAM Banc 1 (8 KB), WRAM Bancs 2–7 (24 KB), `cgbMode`, `doubleSpeed`, `speedSwitchArmed`, `vramBank`, `wramBank`, estat `HDMA`, `bgPalRam`/`objPalRam` (128 B), `bcps`/`ocps` i tots els registres + *timestamp* d'RTC. |
-
-### Peu estàndard RTC de 48 bytes al final del `.sav`
-
-Per a cartutxos MBC3+RTC (`0x0F`/`0x10`), `GetBatterySaveBytes()` afegeix després de la SRAM els **48 bytes estàndard** (`5 × uint32` registres vius + `5 × uint32` registres *latched* + `int64` *timestamp* Unix UTC). En carregar (`LoadBatterySaveBytes()`), accepta tant **48 bytes** com **44 bytes** (*timestamp* `uint32` antic) i fa avançar el rellotge automàticament segons el temps real transcorregut.
-
-### Configuració JSON (`GameBoyDMG_config.json`)
-
-```json
-{
-  "PaletteIndex": 0,
-  "Volume": 0.75,
-  "Muted": false,
-  "FrameBlend": true,
-  "IntegerScale": true,
-  "VSync": true,
-  "SmoothFilter": false,
-  "SwapAB": false,
-  "CgbColorCorrection": true,
-  "PreferDmgForHybrid": false,
-  "RecentRoms": [
-    "C:\\ROMs\\PokemonCrystal.gbc",
-    "C:\\ROMs\\TetrisDX.gbc"
-  ]
-}
-```
+* **Inspector de VRAM i Tilemaps (`ui\03-Dev-Vram.ps1`):**
+  * Permet commutar entre el **Banc 0** (patrons de *tiles* i mapes d'índexs `0x9800`/`0x9C00`) i el **Banc 1** de CGB (atributs de paleta, inversió X/Y i banc de *tile*).
+  * Dibuixa en temps real el rectangle del *viewport* (`SCX`, `SCY`, 160×144 px) sobre el mapa de 256×256 px per depurar el *scroll* i les transicions de pantalla.
+  * Mostra les 8 paletes de fons (BG) i 8 paletes d'objectes (OBJ) en format RGB555 de 15 bits amb els seus valors hexadecimals.
+* **Inspector d'OAM (`ui\08-Dev-Oam.ps1`):**
+  * Inspecciona els 160 bytes de la memòria d'atributs d'objectes (`0xFE00–0xFE9F`, 40 *sprites* × 4 bytes).
+  * Renderitza cada *sprite* ampliat (en mode 8×8 o 8×16 segons `LCDC` bit 2) i mostra en passar el ratolí la seva posició `(X, Y)`, índex de *tile*, paleta assignada i *flags* d'atributs.
+* **Depurador i Desensamblador CPU (`ui\06-Dev-Cpu.ps1`):**
+  * Mostra tots els registres de 16 bits (`AF`, `BC`, `DE`, `HL`, `SP`, `PC`), els indicadors d'estat (`Z`, `N`, `H`, `C`), l'estat d'interrupcions (`IME`, `IE`, `IF`) i el mode de velocitat CGB.
+  * Permet aturar l'execució (`F5`), avançar instrucció a instrucció (*Step Into*) i visualitzar les etiquetes simbòliques carregades des de `.sym`.
+* **Oscil·loscopi APU (`ui\05-Dev-Scope.ps1`):**
+  * Representa gràficament les formes d'ona individuals dels 4 canals de so i el senyal estèreo resultant en temps real.
 
 ---
 
-## 9. Eines per a desenvolupadors adaptades a Game Boy Color
-
-Totes les eines mantenen **cost pràcticament zero quan estan tancades** (darrere booleans volàtils) i **refresc a 20 Hz** (`devTimer.Interval = 50`).
-
-* **Visor VRAM, Tilemaps i CRAM (`03-Dev-Vram.ps1`):** `RenderVramTiles` admet `bank` (`0`/`1` o `VBK` automàtic) i `cgbPalIdx` (`0..7`); `RenderTilemap` pinta el mapa de 256×256 amb els colors i *flips* del Banc 1; **`CgbPaletteCanvas`** mostra les 16 paletes CRAM (8 BG + 8 OBJ) en directe.
-* **Consola del Port Sèrie (`04-Dev-Serial.ps1`):** actualitza la caixa només quan canvia `GetSerialTotalBytes()` o el mode ASCII/HEX.
-* **Oscil·loscopi APU (`05-Dev-Scope.ps1`):** captura 4 *ring buffers* sense bloquejos de 256 mostres només quan la finestra és oberta, estabilitzant l'ona per creuament ascendent de zero.
-* **Depurador CPU SM83 + `.sym` + Trace (`06-Dev-Cpu.ps1`):** *Breakpoints* i *Watchpoints* en arrays `bool[65536]` O(1), *Step Over* amb `tempBreakpoint`, anotació automàtica d'etiquetes `.sym` (RGBDS/GBDK/BGB), indicadors `VBK`, `SVBK`, `HW: CGB 1x/2x`, i gravació del Trace Logger amb prefix `1x`/`2x` sobre un `StreamWriter` amb *buffer* de 64 KB.
-* **Editor Hexadecimal (`07-Dev-Hex.ps1`):** lectures sense efectes secundaris (`PeekByteInternal`), botons separats `WRAM0` (`$C000`) i `WRAMX` (`$D000`), resolució de noms `.sym` i escriptures `PokeByte` amb protecció `inPoke` contra falsos *watchpoints*.
-* **Inspector OAM (`08-Dev-Oam.ps1`):** `OamCanvas` (40 sprites a 4× sobre transparència) renderitza en color real CGB fent servir el bit 3 (banc VRAM) i bits 0–2 (`OBP0–7`).
-* **Cercador de RAM de 8 bancs WRAM i Cheats (`09-Dev-Cheats.ps1`):** guarda una llista `List<SearchHit>` amb parells `(Bank, Addr, PrevVal)` per escanejar els **32 KB complets de WRAM (`00:C000`–`07:DFFF`)** + `HRAM` (+ `ERAM`). `TryResolveBankedAddress` accepta `BB:AAAA`, adreces planes i noms `.sym` (resolent el seu banc WRAM). Els cheats actius congelen directament el banc assignat (`PokeRamBankedUnlocked`) i es desen en fitxers `.cht` de 5 camps (`ADDR|VAL|EN|LABEL|BANK`, retrocompatibles amb 4 camps).
-
----
-
-## 10. La capa WinForms en PowerShell i flux de compilació
-
-* **High-DPI:** `SetProcessDPIAware()` s'executa a `01-Config.ps1` abans d'instanciar controls.
-* **Àmbit `$script:` obligatori en *callbacks*:** els *scriptblocks* d'esdeveniments WinForms a PowerShell s'executen fora del marc local de la funció que els va crear; tots els controls es guarden a `$script:*` abans de connectar esdeveniments i utilitzen `$s` (*sender*).
-* **Compatibilitat C# 5 / UTF-8:** tots els `.cs` eviten sintaxi C# 6+ i literals no-ASCII perquè `csc.exe` (PowerShell 5.1) i Roslyn (PowerShell 7+) els compilin sense errors.
-* **Recompilació en desenvolupament:** com que .NET no descarrega ensamblats compilats amb `Add-Type` dins d'una mateixa sessió, després d'editar qualsevol fitxer dins de `core/` cal provar l'emulador en un procés net (`powershell -NoProfile -ExecutionPolicy Bypass -File .\GameBoyCGB_Dev.ps1`).
-
----
-
-## 11. Possibles ampliacions futures
-
-1. **Selector de banc VRAM/WRAM a l'Editor Hexadecimal:** inspeccionar qualsevol dels 2 bancs de VRAM o 8 bancs de WRAM sense alterar `VBK` ni `SVBK`.
-2. **Visor i editor d'RTC MBC3 al menú Dev:** consultar i ajustar manualment dia, hora, minut, segon i bit `Halt` en directe.
-3. **PPU basada en Pixel FIFO:** suport per a efectes gràfics *mid-scanline* i precisió a nivell de *T-cycle*.
+*Documentació tècnica redactada amb el suport de Gemini.*
