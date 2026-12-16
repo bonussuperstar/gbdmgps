@@ -1,4 +1,4 @@
-﻿# ==============================================================================
+# ==============================================================================
 # ui/02-RomAndSaves.ps1 (v9-CGB - GbCgbV9Dev)
 # Carrega de ROMs (.gb/.gbc), recents, bateria (.sav + RTC 48B), Save States i Hex
 # Codi creat per Gemini
@@ -199,11 +199,44 @@ function Add-RecentRom([string]$path) {
     Save-UserConfig
 }
 
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+function Get-RomBytes([string]$filePath) {
+    if ([System.IO.Path]::GetExtension($filePath).ToLowerInvariant() -ne ".zip") {
+        return [System.IO.File]::ReadAllBytes($filePath)
+    }
+
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($filePath)
+    try {
+        $entry = $zip.Entries | Where-Object {
+            $_.Length -gt 0 -and
+            @(".gb", ".gbc", ".sgb") -contains ([System.IO.Path]::GetExtension($_.Name).ToLowerInvariant())
+        } | Select-Object -First 1
+
+        if ($null -eq $entry) {
+            throw "El fitxer ZIP no conté cap ROM (.gb, .gbc o .sgb)."
+        }
+
+        $inStream = $entry.Open()
+        $ms = New-Object System.IO.MemoryStream ([int]$entry.Length)
+        try {
+            $inStream.CopyTo($ms)
+            return $ms.ToArray()
+        }
+        finally {
+            $ms.Dispose()
+            $inStream.Dispose()
+        }
+    }
+    finally {
+        $zip.Dispose()
+    }
+}
 function Load-GbRom([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) { return }
     Save-BatteryRam $false
     try {
-        $bytes = [System.IO.File]::ReadAllBytes($path)
+        $bytes = Get-RomBytes $path
         $script:emu.LoadRom($bytes)
         $script:currentRomPath = $path
         Add-RecentRom $path

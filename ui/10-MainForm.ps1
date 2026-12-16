@@ -22,7 +22,7 @@ $script:form.AllowDrop = $true
 $script:menuStrip = New-Object System.Windows.Forms.MenuStrip
 
 $mFile = New-Object System.Windows.Forms.ToolStripMenuItem("&Arxiu")
-$miOpen = New-Object System.Windows.Forms.ToolStripMenuItem("&Obrir ROM (.gb/.gbc)...")
+$miOpen = New-Object System.Windows.Forms.ToolStripMenuItem("&Obrir ROM (.gb/.gbc/.zip)...")
 $miOpen.ShortcutKeys = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::O
 $script:mRecent = New-Object System.Windows.Forms.ToolStripMenuItem("ROMs &recents")
 $miSaveState = New-Object System.Windows.Forms.ToolStripMenuItem("Desar Save State (F9)")
@@ -356,7 +356,7 @@ $miDevAll.Add_Click({ Show-VramViewer; Show-SerialConsole; Show-ApuScope; Show-C
 
 $miOpen.Add_Click({
     $ofd = New-Object System.Windows.Forms.OpenFileDialog
-    $ofd.Filter = "Game Boy / Color ROMs (*.gb;*.gbc)|*.gb;*.gbc|Tots els fitxers (*.*)|*.*"
+    $ofd.Filter = "Game Boy / Color ROMs (*.gb;*.gbc;*.sgb;*.zip)|*.gb;*.gbc;*.sgb;*.zip|Tots els fitxers (*.*)|*.*"
     if ($ofd.ShowDialog() -eq "OK") { Load-GbRom $ofd.FileName }
 })
 $miSaveState.Add_Click({ Save-CurrentState })
