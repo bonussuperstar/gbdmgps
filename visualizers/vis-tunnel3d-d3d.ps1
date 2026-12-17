@@ -1,4 +1,4 @@
-﻿# ==============================================================================
+# ==============================================================================
 # visualizers/vis-tunnel3d-d3d.ps1
 # Visualitzador 3D en perspectiva Z accelerat per Direct3D 9 (GbCgbV9Dev_MusicVis)
 # Inclou zoom òptic cap al centre amb rodeta del ratolí o tecles +/- (0 = reset)
@@ -519,6 +519,7 @@ $form.BackColor = [System.Drawing.Color]::FromArgb(9, 10, 16)
 $form.KeyPreview = $true
 
 $hudPanel = New-Object System.Windows.Forms.Panel
+$hudPanel.Name = "hudPanel"
 $hudPanel.Dock = "Top"
 $hudPanel.Height = 50
 $hudPanel.BackColor = [System.Drawing.Color]::FromArgb(13, 15, 22)
@@ -866,4 +867,27 @@ $form.Add_FormClosed({
     [System.Environment]::Exit(0)
 })
 
+$form.KeyPreview = $true
+$form.Add_KeyDown({
+    param($s, $e)
+    if ($e.KeyCode -eq [System.Windows.Forms.Keys]::H) {
+        $stack = New-Object System.Collections.Generic.Stack[System.Windows.Forms.Control]
+        $stack.Push($s)
+        while ($stack.Count -gt 0) {
+            $cur = $stack.Pop()
+            foreach ($child in $cur.Controls) {
+                if ($child.Name -eq "hudPanel") {
+                    $child.Visible = -not $child.Visible
+                    $s.PerformLayout()
+                    $e.Handled = $true
+                    $e.SuppressKeyPress = $true
+                    return
+                }
+                if ($child.HasChildren) {
+                    $stack.Push($child)
+                }
+            }
+        }
+    }
+})
 [void]$form.ShowDialog()
